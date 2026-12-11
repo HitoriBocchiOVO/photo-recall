@@ -2,11 +2,27 @@
 
 > 打开就能看到"过去的今天"，零输入、零决策。定位不是云相册，是回忆触发器。
 
-## 当前状态：**骨架阶段**
+## 仓库
 
-- 后端可编译、可启动，接口契约已按 `03-API-接口清单.md` 全部占位（除 `/api/health` 外均返回 `code=5000 接口尚未实现`）
-- 前端原型可看（H5），三页已跑通：那年今日 / 时间线 / 大图
-- 业务实现按 `04-PLAN-阶段计划与验收判据.md` 逐任务交付
+| 仓库 | 是什么 |
+|---|---|
+| **photo-recall**（本仓） | 后端：SpringBoot 3.3 / JDK 21 / MySQL，端口 8096 |
+| [photo-recall-web](https://github.com/HitoriBocchiOVO/photo-recall-web) | 前端：uni-app(Vue3) + H5 原型，H5 开发端口 5180 |
+
+## 当前状态
+
+已跑通（真实业务逻辑，非占位）：
+
+- 设备注册与鉴权：无账号体系，`/api/device/register` 发 HMAC 签名设备令牌（30 天），`/api/device/heartbeat`
+- 导入：`/api/import/check` 先判定去重、命中即一个字节都不传；`/api/upload/one` 落缩略图
+- 时间轴：`/api/timeline` 游标分页、`/api/timeline/years` 年份聚合、`/api/photo/{id}/thumb`、照片删除
+- 那年今日：`/api/memory/today`、`/api/memory/push/ack`
+
+仍是占位（调用返回 `code=5000 接口尚未实现`）：
+
+- 分片上传：`/api/upload/session`、`/api/upload/complete`
+- 相册协作：`/api/album/{albumId}/invite`、`/api/album/join`、`/api/album/{albumId}/timeline`
+- 定时任务：`MemoryComputeJob` 回忆预计算、`MemoryPushJob` 推送（骨架，仅打日志）
 
 ## 目录
 
@@ -21,9 +37,14 @@ photo-recall/                      后端（SpringBoot 3.3 / JDK 21）
 │   ├─ application.yml
 │   └─ db/schema.sql          ← 7 张表，本地先建库再执行
 └─ scripts/start.sh, stop.sh
+```
 
-photo-recall-web/                  前端（原型 → uni-app）
-└─ prototype/index.html              三页可点原型
+前端在独立仓库 [photo-recall-web](https://github.com/HitoriBocchiOVO/photo-recall-web)，两仓平级放置即可：
+
+```
+IdeaProjects/
+├─ photo-recall/        ← 本仓（后端）
+└─ photo-recall-web/    ← 前端
 ```
 
 ## 本地起后端
@@ -48,7 +69,7 @@ curl http://127.0.0.1:8096/api/health
 ## 看前端原型
 
 ```bash
-cd photo-recall-web/prototype
+cd ../photo-recall-web/prototype
 python -m http.server 5177 --bind 127.0.0.1
 # 浏览器打开 http://127.0.0.1:5177/
 ```
