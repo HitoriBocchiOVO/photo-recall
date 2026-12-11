@@ -1,0 +1,28 @@
+target/
+*.jar
+!.mvn/wrapper/maven-wrapper.jar
+
+# 本地数据（缩略图落盘目录）
+data/
+
+# 日志
+*.log
+logs/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Python 脚本缓存
+__pycache__/
+*.pyc
+
+# 前端产物
+node_modules/
+dist/
+
+# 环境变量（真值只在仓库外）
+*.env
+.env.*

@@ -1,0 +1,63 @@
+server:
+  port: 8096
+  # 部署到服务器时只监听回环，对外走 nginx（与 cargo-insight 同一套做法）
+  # address: 127.0.0.1
+
+spring:
+  application:
+    name: photo-recall
+  jackson:
+    default-property-inclusion: non_null
+    time-zone: Asia/Shanghai
+  servlet:
+    multipart:
+      # 分片上传：单片 2MB，整体上限给到 4MB 余量
+      max-file-size: 4MB
+      max-request-size: 8MB
+
+  datasource:
+    url: jdbc:mysql://${RECALL_DB_HOST:127.0.0.1}:${RECALL_DB_PORT:3306}/photo_recall?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    username: ${RECALL_DB_USER:root}
+    # 口令只从环境变量读，仓库不落明文
+    password: ${RECALL_DB_PASSWORD:}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 6
+      minimum-idle: 1
+      connection-timeout: 5000
+
+  data:
+    redis:
+      host: ${RECALL_REDIS_HOST:127.0.0.1}
+      port: ${RECALL_REDIS_PORT:6379}
+      database: ${RECALL_REDIS_DB:0}
+      password: ${RECALL_REDIS_PASSWORD:}
+      timeout: 3000ms
+
+# ============================================================================
+# 项目自身的配置
+# ============================================================================
+recall:
+  # 设备令牌签名密钥：生产必须用环境变量覆盖，仓库里只留开发默认值
+  auth:
+    secret: ${RECALL_TOKEN_SECRET:dev-secret-change-me}
+    ttl-seconds: 2592000          # 30 天：回顾类产品不该让用户反复登录
+  # 相似去重参数：先用经验值跑通，阶段 0 用真实样本再调
+  dedupe:
+    similar-threshold: 8          # 64bit pHash 的汉明距离阈值
+    bucket-limit: 200             # 单个桶最多取多少候选
+  storage:
+    type: local
+    local-root: ./data/thumbs
+    public-base-url: ""
+    max-part-size: 2097152
+  job:
+    # 本地开发默认不跑定时；服务器上用环境变量 RECALL_JOB_ENABLED=true 打开
+    enabled: ${RECALL_JOB_ENABLED:false}
+    memory-compute-cron: "0 30 0 * * ?"
+    memory-push-cron: "0 0 20 * * ?"
+
+logging:
+  level:
+    root: INFO
+    com.ysj.photorecall: DEBUG

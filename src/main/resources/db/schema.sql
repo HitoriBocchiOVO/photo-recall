@@ -1,0 +1,104 @@
+-- ============================================================================
+-- photo-recall 表结构（MySQL 8.0，utf8mb4）
+-- 设计要点：
+--   1. 不存原图，只存缩略图的对象存储 key（thumb_key）
+--   2. 分页一律游标（shot_day + id），不用 offset
+--   3. 那年今日靠物化表 memory_push，唯一键保证推送幂等
+--   4. pHash 拆 4 段 16bit 建桶，避免相似比对 O(n²)
+-- ============================================================================
+
+CREATE DATABASE IF NOT EXISTS photo_recall
+    DEFAULT CHARACTER SET utf8mb4
+    COLLATE utf8mb4_general_ci;
+
+USE photo_recall;
+
+-- 用户 ------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS pr_user (
+    id          BIGINT       AUTO_INCREMENT PRIMARY KEY,
+    device_id   VARCHAR(64)  NOT NULL COMMENT '匿名设备标识，首版不做注册',
+    nickname    VARCHAR(50)  NULL,
+    active_flag TINYINT      NOT NULL DEFAULT 1 COMMENT '1=活跃，预计算只跑活跃用户',
+    last_open   DATETIME     NULL,
+    create_time DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_pr_user_device (device_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 照片（只存元数据 + 缩略图 key）------------------------------------------------
+CREATE TABLE IF NOT EXISTS pr_photo (
+    id          BIGINT       AUTO_INCREMENT PRIMARY KEY,
+    user_id     BIGINT       NOT NULL,
+    file_hash   CHAR(32)     NOT NULL COMMENT 'MD5，精确去重',
+    phash       CHAR(16)     NOT NULL COMMENT '64bit 感知哈希 hex',
+    shot_day    DATE         NOT NULL COMMENT '拍摄日（已按 EXIF 时区归一到本地日）',
+    shot_time   DATETIME     NOT NULL COMMENT '拍摄时间（本地时间）',
+    tz_offset   SMALLINT     NOT NULL DEFAULT 480 COMMENT 'EXIF 时区偏移，单位分钟',
+    width       INT          NOT NULL,
+    height      INT          NOT NULL,
+    thumb_key   VARCHAR(200) NOT NULL COMMENT '对象存储 key，不存 URL（换域名不改数据）',
+    thumb_size  INT          NOT NULL COMMENT '字节数，用于成本统计',
+    dev_model   VARCHAR(64)  NULL,
+    city        VARCHAR(50)  NULL COMMENT 'GPS 反查城市，精度只到城市',
+    deleted     TINYINT      NOT NULL DEFAULT 0 COMMENT '软删标记：1=用户已删除，所有查询必须过滤',
+    dup_of      BIGINT       NULL COMMENT '被判为重复时指向保留的那张',
+    create_time DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_pr_photo_hash (user_id, file_hash),
+    KEY idx_pr_photo_timeline (user_id, shot_day DESC, id DESC),
+    KEY idx_pr_photo_alive (user_id, deleted, shot_day, id),
+    KEY idx_pr_photo_phash (user_id, phash)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- pHash 分桶（相似去重加速）----------------------------------------------------
+-- 64bit 拆 4 段 16bit，每张照片插 4 行；查询时只在同桶内算汉明距离
+CREATE TABLE IF NOT EXISTS pr_phash_bucket (
+    id          BIGINT      AUTO_INCREMENT PRIMARY KEY,
+    user_id     BIGINT      NOT NULL,
+    part_no     TINYINT     NOT NULL COMMENT '0..3',
+    part_value  SMALLINT    NOT NULL COMMENT '该段 16bit 值（有符号存储）',
+    photo_id    BIGINT      NOT NULL,
+    KEY idx_pr_phash_bucket (user_id, part_no, part_value)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 按天聚合（喂时间线，"某年某月共几张"）----------------------------------------
+CREATE TABLE IF NOT EXISTS pr_timeline_day (
+    user_id     BIGINT   NOT NULL,
+    day         DATE     NOT NULL,
+    photo_count INT      NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, day)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 那年今日（物化 + 推送幂等）---------------------------------------------------
+CREATE TABLE IF NOT EXISTS pr_memory_push (
+    id          BIGINT     AUTO_INCREMENT PRIMARY KEY,
+    user_id     BIGINT     NOT NULL,
+    day         DATE       NOT NULL COMMENT '今天（推送/展示的目标日）',
+    photo_ids   TEXT       NOT NULL COMMENT '预计算好的照片 id 列表，逗号分隔，上限 20',
+    years       VARCHAR(50) NOT NULL COMMENT '涉及的年份，如 2019,2022',
+    pushed_at   DATETIME   NULL COMMENT '推送成功时间，NULL=未推',
+    UNIQUE KEY uk_pr_memory_user_day (user_id, day)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 上传会话（断点续传）---------------------------------------------------------
+CREATE TABLE IF NOT EXISTS pr_upload_session (
+    id           BIGINT      AUTO_INCREMENT PRIMARY KEY,
+    upload_id    CHAR(32)    NOT NULL COMMENT '客户端生成，幂等键',
+    user_id      BIGINT      NOT NULL,
+    total_parts  INT         NOT NULL,
+    done_parts   INT         NOT NULL DEFAULT 0,
+    status       VARCHAR(16) NOT NULL DEFAULT 'OPEN' COMMENT 'OPEN/DONE/ABORTED',
+    create_time  DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time  DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_pr_upload_id (upload_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 家庭共享成员（第 3 阶段启用，第 1 阶段只建表不写）----------------------------
+CREATE TABLE IF NOT EXISTS pr_album_member (
+    id          BIGINT      AUTO_INCREMENT PRIMARY KEY,
+    album_id    BIGINT      NOT NULL COMMENT '回忆组 id',
+    user_id     BIGINT      NOT NULL,
+    role        VARCHAR(16) NOT NULL DEFAULT 'VIEWER' COMMENT 'OWNER/EDITOR/VIEWER',
+    invite_code CHAR(8)     NULL,
+    create_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_pr_album_member (album_id, user_id),
+    KEY idx_pr_album_invite (invite_code)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
