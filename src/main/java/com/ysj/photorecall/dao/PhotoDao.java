@@ -141,6 +141,25 @@ public class PhotoDao {
                 MAPPER, userId, limit);
     }
 
+    /** 某一天的全部照片（按天看：回忆页/兜底都按天整批给）。 */
+    public List<PhotoRow> byDay(long userId, LocalDate day, int limit) {
+        return jdbc.query(
+                "SELECT id, shot_day, thumb_key, dev_model, city, width, height FROM pr_photo "
+                        + "WHERE user_id = ? AND dup_of IS NULL AND deleted = 0 AND shot_day = ? "
+                        + "ORDER BY id DESC LIMIT ?",
+                MAPPER, userId, java.sql.Date.valueOf(day), limit);
+    }
+
+    /** 最近有照片的那一天（没有照片返回 null）。 */
+    public LocalDate latestDay(long userId) {
+        return jdbc.query(
+                "SELECT MAX(shot_day) AS d FROM pr_photo WHERE user_id = ? AND dup_of IS NULL AND deleted = 0",
+                (rs, i) -> {
+                    java.sql.Date d = rs.getDate("d");
+                    return d == null ? null : d.toLocalDate();
+                }, userId).stream().filter(java.util.Objects::nonNull).findFirst().orElse(null);
+    }
+
     /**
      * 删除一张照片（物理删），并做三件配套动作（漏任一件都有后遗症）：
      *

@@ -2,6 +2,7 @@ package com.ysj.photorecall.service;
 
 import com.ysj.photorecall.config.ObjectStorageService;
 import com.ysj.photorecall.dao.PhotoDao;
+import com.ysj.photorecall.dto.ImportDtos;
 import com.ysj.photorecall.dto.PhotoDtos;
 import com.ysj.photorecall.common.BizException;
 import java.time.LocalDate;
@@ -67,6 +68,35 @@ public class PhotoService {
         return new PhotoDtos.UploadResp(photoId, thumbUrl(photoId), (int) stored.size());
     }
 
+    /**
+     * App 端导入：客户端只把原图压成缩略图（plus.zip.compressImage）直接传上来，
+     * 哈希（SHA-256 前 32 位）、感知哈希、去重与落库全部在这里做。
+     *
+     * <p>与 H5 的区别：H5 在本地算哈希后先 check 再传、命中重复一字节不传；
+     * App 的 service 层没有 DOM/canvas，所以由服务端解码算哈希，重复的照片会浪费一次缩略图上传（约 150KB）。</p>
+     */
+    public ImportDtos.AppUploadResp appUpload(long userId, byte[] body, LocalDate shotDay,
+                                              int width, int height, String devModel, String city) {
+        if (body == null || body.length == 0) {
+            throw BizException.param("缩略图内容为空");
+        }
+        String fileHash = ImageHashUtil.sha256Prefix32(body);
+        String pHash = ImageHashUtil.boxHash(body);
+        LocalDate day = shotDay == null ? LocalDate.now() : shotDay;
+
+        if (photoDao.existsByHash(userId, fileHash)) {
+            log.info("[App导入] 重复（精确）userId={} hash={}", userId, fileHash);
+            return new ImportDtos.AppUploadResp("DUP_EXACT", null, null, null);
+        }
+        Long similar = dedupeService.findSimilar(userId, pHash);
+        if (similar != null) {
+            log.info("[App导入] 重复（相似）userId={} hash={} similar={}", userId, fileHash, similar);
+            return new ImportDtos.AppUploadResp("DUP_SIMILAR", null, similar, null);
+        }
+        PhotoDtos.UploadResp saved = saveThumb(userId, fileHash, pHash, day, body, width, height, devModel, city);
+        return new ImportDtos.AppUploadResp("NEW", saved.photoId(), null, saved.thumbSize());
+    }
+
     /* ---------------- 时间线 ---------------- */
 
     public PhotoDtos.TimelinePage timeline(long userId, String cursor, int size) {
@@ -96,17 +126,41 @@ public class PhotoService {
 
     /* ---------------- 那年今日 ---------------- */
 
+    /** 按天看时一天最多返回多少张（个人相册足够；故意不做分页，UI 是横滑的整批）。 */
+    private static final int DAY_LIMIT = 200;
+
+    /**
+     * 那年今日，按天整批给（2026-12-16 改）：
+     * <ol>
+     *   <li><b>往年同月同日</b>（可能有多年）→ 全部照片，yearsAgo = 最近那年的年份差；</li>
+     *   <li>今天有照片（今天导入的）→ 今天全部照片，empty=false、yearsAgo=0（标题「今天」）；</li>
+     *   <li>都没有 → 兜底到最近有照片的那一天，把<b>那一天</b>整批给回（empty=true + fallbackDay）。</li>
+     * </ol>
+     *
+     * <p>修正前的两个毛病：① 每天只给 8 张，实际一天有 19 张也只看到 8 张；
+     * ② 今天刚导入的照片被当成「今天没拍」的兜底（因为那年今日只查往年），文案和事实不符。</p>
+     */
     public PhotoDtos.MemoryResp memory(long userId, LocalDate today) {
-        List<PhotoDao.PhotoRow> hits = photoDao.sameDayPastYears(userId, today, 8);
-        if (!hits.isEmpty()) {
-            int yearsAgo = today.getYear() - hits.get(0).shotDay().getYear();
+        // 1) 往年同月同日（可能有多年，从近到远）
+        List<PhotoDao.PhotoRow> past = photoDao.sameDayPastYears(userId, today, DAY_LIMIT);
+        if (!past.isEmpty()) {
+            int yearsAgo = today.getYear() - past.get(0).shotDay().getYear();
             return new PhotoDtos.MemoryResp(false, null, yearsAgo,
-                    hits.stream().map(this::toView).toList());
+                    past.stream().map(this::toView).toList());
         }
-        // 兜底：不做"暂无数据"空页，顺延到最近有照片的一天
-        List<PhotoDao.PhotoRow> latest = photoDao.latest(userId, 8);
-        String fallbackDay = latest.isEmpty() ? null : latest.get(0).shotDay().format(DAY);
-        return new PhotoDtos.MemoryResp(true, fallbackDay, 0,
+        // 2) 今天有照片：今天看今天（今天导入的照片 shot_day 就是今天）
+        List<PhotoDao.PhotoRow> todayRows = photoDao.byDay(userId, today, DAY_LIMIT);
+        if (!todayRows.isEmpty()) {
+            return new PhotoDtos.MemoryResp(false, null, 0,
+                    todayRows.stream().map(this::toView).toList());
+        }
+        // 3) 兜底：最近有照片的那一天，给这一天的整批
+        LocalDate latestDay = photoDao.latestDay(userId);
+        if (latestDay == null) {
+            return new PhotoDtos.MemoryResp(true, null, 0, List.of());
+        }
+        List<PhotoDao.PhotoRow> latest = photoDao.byDay(userId, latestDay, DAY_LIMIT);
+        return new PhotoDtos.MemoryResp(true, latestDay.format(DAY), 0,
                 latest.stream().map(this::toView).toList());
     }
 

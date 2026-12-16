@@ -51,6 +51,12 @@ recall:
     local-root: ./data/thumbs
     public-base-url: ""
     max-part-size: 2097152
+  # 高德 Web 服务（逆地理：导入时定位坐标 → 省/市，只到市级）
+  # key 只从环境变量 AMAP_KEY 读（服务器写 /opt/photo-recall/photo-recall.env，不入库）；留空则跳过地理解析（照片显示「未知地点」）
+  amap:
+    key: ${AMAP_KEY:}
+    regeo-url: https://restapi.amap.com/v3/geocode/regeo
+    timeout-ms: 3000
   job:
     # 本地开发默认不跑定时；服务器上用环境变量 RECALL_JOB_ENABLED=true 打开
     enabled: ${RECALL_JOB_ENABLED:false}

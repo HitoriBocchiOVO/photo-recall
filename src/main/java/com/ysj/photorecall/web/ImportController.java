@@ -69,6 +69,34 @@ public class ImportController {
                 day, file.getBytes(), width, height, devModel, city));
     }
 
+    /**
+     * App 端导入：客户端用原生压缩（plus.zip.compressImage）只传缩略图，
+     * 服务端算 SHA-256 / 感知哈希、去重并落库。
+     * 返回 verdict = NEW / DUP_EXACT / DUP_SIMILAR（重复也返回 code=0，前端按 verdict 计数）。
+     */
+    @PostMapping("/api/import/app-upload")
+    public ApiResponse<ImportDtos.AppUploadResp> appUpload(
+            @RequestAttribute("pr_user_id") long userId,
+            @RequestParam("file") MultipartFile file,
+            @RequestParam("shotDay") String shotDay,
+            @RequestParam(value = "width", required = false, defaultValue = "0") int width,
+            @RequestParam(value = "height", required = false, defaultValue = "0") int height,
+            @RequestParam(value = "devModel", required = false) String devModel,
+            @RequestParam(value = "city", required = false) String city,
+            @RequestParam(value = "locErr", required = false) String locErr) throws IOException {
+        LocalDate day;
+        try {
+            day = LocalDate.parse(shotDay);
+        } catch (Exception e) {
+            throw BizException.param("shotDay 格式必须是 yyyy-MM-dd");
+        }
+        if (locErr != null && !locErr.isBlank()) {
+            log.info("[App导入] userId={} 定位备注: {}", userId,
+                    locErr.length() > 180 ? locErr.substring(0, 180) : locErr);
+        }
+        return ApiResponse.ok(photoService.appUpload(userId, file.getBytes(), day, width, height, devModel, city));
+    }
+
     /* ---------------- 分片上传：阶段 2 才做，先明确拒绝而不是静默 404 ---------------- */
 
     @PostMapping("/api/upload/session")
