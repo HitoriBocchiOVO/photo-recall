@@ -1,7 +1,10 @@
 package com.ysj.photorecall.dao;
 
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -114,6 +117,111 @@ public class PhotoDao {
                 java.sql.Date.valueOf(cursorDay), cursorId, size);
     }
 
+    /** 「未知地点」桶的固定 key（city 为 NULL 或 TRIM 后为空都归它，见 SPEC 2026-12-17 §0 第 3 条）。 */
+    public static final String UNKNOWN_KEY = "__unknown__";
+
+    /**
+     * 按地点聚合：每桶的张数、最早/最晚 shot_day、以及封面照片 id。
+     *
+     * <p>为什么未知桶在 Java 里合并而不是交给 SQL：{@code GROUP BY TRIM(city)} 会把 NULL 与 ''
+     * 算成两组（MySQL 里 NULL 与空串不相等），直接返回会出现两条「未知地点」。
+     * SPEC §0 第 3 条要求未知桶只有一条，所以这里按 {@link #UNKNOWN_KEY} 归并
+     * （count 相加、MIN/MAX 取并集）。注意这里的合并口径必须与 {@link #placePage} 的 WHERE 谓词一致，
+     * 否则列表里的张数和点进去看到的照片会对不上。</p>
+     *
+     * <p>封面色没有塞进聚合 SQL：MySQL 8 的窗口函数能做，但会和 {@link #page} 的排序各写一遍，
+     * 将来改排序必然漏一处。这里直接复用 {@link #placePage} 取该桶第一张
+     * （ORDER BY shot_day DESC, id DESC LIMIT 1），排序口径只有一份。桶的数量级是「一个用户去过的省市」，
+     * 几十条 N+1 查询可以接受。</p>
+     */
+    public List<PlaceBucket> placeSummaries(long userId) {
+        List<PlaceBucket> raw = jdbc.query(
+                "SELECT TRIM(city) AS city_key, COUNT(*) AS c, MIN(shot_day) AS first_day, MAX(shot_day) AS last_day "
+                        + "FROM pr_photo WHERE user_id = ? AND dup_of IS NULL AND deleted = 0 "
+                        + "GROUP BY TRIM(city)",
+                (rs, i) -> new PlaceBucket(
+                        normalizePlaceKey(rs.getString("city_key")),
+                        rs.getInt("c"),
+                        toLocalDate(rs.getDate("first_day")),
+                        toLocalDate(rs.getDate("last_day")),
+                        0L),
+                userId);
+
+        // NULL 组与空串组（TRIM 后为 ''）合并成同一条未知桶（LinkedHashMap 只为保持稳定顺序，最终排序在 service 里做）
+        Map<String, PlaceBucket> merged = new LinkedHashMap<>();
+        for (PlaceBucket b : raw) {
+            merged.merge(b.key(), b, (a, c) -> new PlaceBucket(a.key(), a.count() + c.count(),
+                    earlier(a.firstDay(), c.firstDay()), later(a.lastDay(), c.lastDay()), 0L));
+        }
+
+        List<PlaceBucket> out = new ArrayList<>(merged.size());
+        for (PlaceBucket b : merged.values()) {
+            List<PhotoRow> newest = placePage(userId, b.key(), null, null, 1);
+            long coverId = newest.isEmpty() ? 0L : newest.get(0).id();
+            out.add(new PlaceBucket(b.key(), b.count(), b.firstDay(), b.lastDay(), coverId));
+        }
+        return out;
+    }
+
+    /**
+     * 某地点的游标页：排序与游标谓词与 {@link #page} 完全一致（shot_day DESC, id DESC）。
+     *
+     * <p>地点筛选：{@code key} 为 {@link #UNKNOWN_KEY} → 匹配 {@code city IS NULL OR TRIM(city) = ''}；
+     * 其它 → 匹配 {@code TRIM(city) = key}。谓词与 {@link #placeSummaries} 的归并口径一一对应。</p>
+     */
+    public List<PhotoRow> placePage(long userId, String key, LocalDate cursorDay, Long cursorId, int size) {
+        boolean unknown = UNKNOWN_KEY.equals(key);
+        String sql = "SELECT id, shot_day, thumb_key, dev_model, city, width, height FROM pr_photo "
+                + "WHERE user_id = ? AND dup_of IS NULL AND deleted = 0 "
+                + (unknown ? "AND (city IS NULL OR TRIM(city) = '') " : "AND TRIM(city) = ? ")
+                + (cursorDay == null ? "" : "AND (shot_day < ? OR (shot_day = ? AND id < ?)) ")
+                + "ORDER BY shot_day DESC, id DESC LIMIT ?";
+        List<Object> args = new ArrayList<>();
+        args.add(userId);
+        if (!unknown) {
+            args.add(key);
+        }
+        if (cursorDay != null) {
+            args.add(java.sql.Date.valueOf(cursorDay));
+            args.add(java.sql.Date.valueOf(cursorDay));
+            args.add(cursorId);
+        }
+        args.add(size);
+        return jdbc.query(sql, MAPPER, args.toArray());
+    }
+
+    /**
+     * TRIM 后为空（NULL / ''）一律归未知桶；其它用 TRIM 后的原文当 key。
+     *
+     * <p>空判定必须与 MySQL {@code TRIM(city)} 语义一致：<b>只去 0x20 空格</b>，所以这里只判
+     * {@code null} / 空串，<b>不能用 {@code isBlank()}</b> —— 它会把 {@code "\t"} / {@code "\u3000"} 也当成空，
+     * 归进未知桶（count 被计入），而明细谓词 {@code TRIM(city) = ''} 并不命中那行，
+     * 结果就是列表里的张数比点进去能翻到的多、聚合与明细不等价。</p>
+     *
+     * @param trimmedCity SQL 侧已经 {@code TRIM(city)} 过的返回值（可空）
+     */
+    private static String normalizePlaceKey(String trimmedCity) {
+        return trimmedCity == null || trimmedCity.isEmpty() ? UNKNOWN_KEY : trimmedCity;
+    }
+
+    private static LocalDate toLocalDate(java.sql.Date d) {
+        return d == null ? null : d.toLocalDate();
+    }
+
+    private static LocalDate earlier(LocalDate a, LocalDate b) {
+        if (a == null) {
+            return b;
+        }
+        return b == null || a.isBefore(b) ? a : b;
+    }
+
+    private static LocalDate later(LocalDate a, LocalDate b) {
+        if (a == null) {
+            return b;
+        }
+        return b == null || a.isAfter(b) ? a : b;
+    }
+
     /** 每年张数（时间线跳年用）。 */
     public List<YearCount> years(long userId) {
         return jdbc.query(
@@ -197,6 +305,10 @@ public class PhotoDao {
 
     public record PhotoRow(long id, LocalDate shotDay, String thumbKey,
                            String devModel, String city, int width, int height) {
+    }
+
+    /** 一个地点桶：key 为 {@link #UNKNOWN_KEY} 时表示未知桶；coverPhotoId 是该桶最新一张的 id。 */
+    public record PlaceBucket(String key, int count, LocalDate firstDay, LocalDate lastDay, long coverPhotoId) {
     }
 
     public record YearCount(int year, int count) {

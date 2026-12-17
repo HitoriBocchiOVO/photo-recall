@@ -27,6 +27,30 @@ public final class PhotoDtos {
     public record TimelinePage(List<PhotoView> items, String nextCursor, boolean hasMore) {
     }
 
+    /**
+     * 一个地点桶（按地点回顾，口径见 SPEC 2026-12-17 §0）。
+     *
+     * <p>地点 = 导入时定位到的省市标签（{@code pr_photo.city}），不是拍摄地。
+     * 普通地点 {@code key} 与 {@code label} 相同（都是 TRIM 后的原文）；
+     * 「未知地点」桶 {@code key="__unknown__"}、{@code label="未知地点"}，且只有一个。</p>
+     *
+     * <p>单独给 {@code coverPhotoId} 而不是复用 {@code PhotoView}：列表页只要一张封面的 id 拼
+     * {@code /api/photo/{id}/thumb}，不需要把整张照片的字段搬过来。</p>
+     */
+    public record PlaceSummary(
+            String key,
+            String label,
+            int count,
+            String firstDay,        // yyyy-MM-dd，该桶 MIN(shot_day)
+            String lastDay,         // yyyy-MM-dd，该桶 MAX(shot_day)
+            long coverPhotoId       // 该桶最新一张（shot_day DESC, id DESC 的第一张）
+    ) {
+    }
+
+    /** 地点列表。{@code total} = 桶数（含未知桶）；{@code totalPhotos} = 所有桶 count 之和。 */
+    public record PlaceListResp(List<PlaceSummary> places, int total, int totalPhotos) {
+    }
+
     public record YearCount(int year, int count) {
     }
 
