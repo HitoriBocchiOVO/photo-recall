@@ -46,7 +46,11 @@ public class ImportController {
      * 单张直传（multipart）。
      *
      * <p>参数：file（缩略图字节）+ fileHash(32hex) + pHash(16hex) + shotDay(yyyy-MM-dd)
-     * + width + height + devModel? + city?</p>
+     * + width + height + devModel? + city? + filterId? + filterVersion?</p>
+     *
+     * <p>{@code filterId / filterVersion} 是冲印风格（可选，SPEC 2026-12-22）：不传 / 传空 = 原片（两列 NULL）；
+     * 传了就得合法（白名单 + version 1..255），否则 4001 且<b>不落库</b>。
+     * 滤镜<b>不参与去重</b>：同一张图带不同滤镜再传仍是重复。</p>
      */
     @PostMapping("/api/upload/one")
     public ApiResponse<PhotoDtos.UploadResp> uploadOne(
@@ -58,15 +62,20 @@ public class ImportController {
             @RequestParam(value = "width", required = false, defaultValue = "0") int width,
             @RequestParam(value = "height", required = false, defaultValue = "0") int height,
             @RequestParam(value = "devModel", required = false) String devModel,
-            @RequestParam(value = "city", required = false) String city) throws IOException {
+            @RequestParam(value = "city", required = false) String city,
+            @RequestParam(value = "filterId", required = false) String filterId,
+            @RequestParam(value = "filterVersion", required = false) String filterVersion) throws IOException {
         LocalDate day;
         try {
             day = LocalDate.parse(shotDay);
         } catch (Exception e) {
             throw BizException.param("shotDay 格式必须是 yyyy-MM-dd");
         }
+        // filterId 为空 = 原片，此时 filterVersion 忽略（前端传空串也走这里）
+        Integer version = filterId == null || filterId.isBlank()
+                ? null : PhotoService.parseFilterVersion(filterVersion);
         return ApiResponse.ok(photoService.saveThumb(userId, fileHash.toLowerCase(), pHash.toLowerCase(),
-                day, file.getBytes(), width, height, devModel, city));
+                day, file.getBytes(), width, height, devModel, city, filterId, version));
     }
 
     /**
@@ -83,7 +92,9 @@ public class ImportController {
             @RequestParam(value = "height", required = false, defaultValue = "0") int height,
             @RequestParam(value = "devModel", required = false) String devModel,
             @RequestParam(value = "city", required = false) String city,
-            @RequestParam(value = "locErr", required = false) String locErr) throws IOException {
+            @RequestParam(value = "locErr", required = false) String locErr,
+            @RequestParam(value = "filterId", required = false) String filterId,
+            @RequestParam(value = "filterVersion", required = false) String filterVersion) throws IOException {
         LocalDate day;
         try {
             day = LocalDate.parse(shotDay);
@@ -94,7 +105,11 @@ public class ImportController {
             log.info("[App导入] userId={} 定位备注: {}", userId,
                     locErr.length() > 180 ? locErr.substring(0, 180) : locErr);
         }
-        return ApiResponse.ok(photoService.appUpload(userId, file.getBytes(), day, width, height, devModel, city));
+        // filterId 为空 = 原片，此时 filterVersion 忽略
+        Integer version = filterId == null || filterId.isBlank()
+                ? null : PhotoService.parseFilterVersion(filterVersion);
+        return ApiResponse.ok(photoService.appUpload(userId, file.getBytes(), day, width, height, devModel, city,
+                filterId, version));
     }
 
     /* ---------------- 分片上传：阶段 2 才做，先明确拒绝而不是静默 404 ---------------- */

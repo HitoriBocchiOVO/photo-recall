@@ -62,6 +62,13 @@ recall:
     enabled: ${RECALL_JOB_ENABLED:false}
     memory-compute-cron: "0 30 0 * * ?"
     memory-push-cron: "0 0 20 * * ?"
+  # 管理接口（/api/admin/**）的额外口令：请求头 X-Admin-Token 必须等于 admin.token
+  # 未配置（默认空）时管理接口一律拒绝（4010「管理口令无效」）——忘了配 env 也不会变成谁都能调
+  admin:
+    token: ${RECALL_ADMIN_TOKEN:}
+  # 冲印风格滤镜：后端只认这一个白名单，css 参数在前端（filters.js 是唯一事实源）
+  filters:
+    allowed: vintage,cool,silver
 
 logging:
   level:

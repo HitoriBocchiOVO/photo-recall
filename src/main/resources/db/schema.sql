@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS pr_photo (
     city        VARCHAR(50)  NULL COMMENT 'GPS 反查城市，精度只到城市',
     deleted     TINYINT      NOT NULL DEFAULT 0 COMMENT '软删标记：1=用户已删除，所有查询必须过滤',
     dup_of      BIGINT       NULL COMMENT '被判为重复时指向保留的那张',
+    filter_id      VARCHAR(16)       NULL COMMENT '冲印风格滤镜 id（vintage/cool/silver），NULL=原片；非破坏性，不改缩略图字节',
+    filter_version TINYINT UNSIGNED  NULL COMMENT '滤镜定义版本（1..255），与 filter_id 同时为 NULL 或同时非空',
     create_time DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uk_pr_photo_hash (user_id, file_hash),
     KEY idx_pr_photo_timeline (user_id, shot_day DESC, id DESC),

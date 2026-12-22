@@ -9,9 +9,18 @@ import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 /**
@@ -28,15 +37,42 @@ public class PhotoService {
     private final PhotoDao photoDao;
     private final DedupeService dedupeService;
     private final ObjectStorageService storage;
+    private final RecallPopupService recallPopupService;
+
+    /**
+     * 冲印风格滤镜白名单（逗号分隔）。后端只认这一个配置项（SPEC 2026-12-22 §0 第 5 条）：
+     * css 参数在前端，后端不存参数、不做渲染。
+     */
+    @Value("${recall.filters.allowed:vintage,cool,silver}")
+    private String allowedFiltersRaw;
+
+    /**
+     * 白名单缓存（NIT-1）：{@code recall.filters.allowed} 是启动期常量，
+     * 没必要每次调用都 split + trim + 建 Set。由 {@link #initAllowedFilterIds()} 在
+     * <b>@Value 注入完成后</b>算一次，之后每次校验只读这一个不可变集合。
+     */
+    private Set<String> allowedFilterIds;
+
+    /** 启动算一次白名单（@PostConstruct 在所有依赖注入之后执行，此时 raw 已是配置值）。 */
+    @PostConstruct
+    void initAllowedFilterIds() {
+        allowedFilterIds = computeAllowedFilterIds();
+    }
 
     /* ---------------- 上传 ---------------- */
 
     /**
      * 保存一张缩略图（幂等：同哈希已存在直接返回已有 id，不重复落存储）。
+     *
+     * <p>{@code filterId / filterVersion} 是冲印风格（可选）：校验与归一规则见
+     * {@link #normalizeFilter}，不合法直接 4001、<b>不写存储也不落库</b>；
+     * 两者都为空 = 原片（两列 NULL）。滤镜只影响展示，<b>不改缩略图字节</b>，
+     * 去重仍然只看 {@code fileHash / pHash}。</p>
      */
     public PhotoDtos.UploadResp saveThumb(long userId, String fileHash, String pHash, LocalDate shotDay,
                                           byte[] body, int width, int height,
-                                          String devModel, String city) {
+                                          String devModel, String city,
+                                          String filterId, Integer filterVersion) {
         if (body == null || body.length == 0) {
             throw BizException.param("缩略图内容为空");
         }
@@ -47,6 +83,8 @@ public class PhotoService {
             throw BizException.param("pHash 必须是 16 位十六进制");
         }
         LocalDate day = shotDay == null ? LocalDate.now() : shotDay;
+        // 先校验滤镜（不合法就 4001，且此时还没写对象存储、没落库）
+        FilterSetting filter = normalizeFilter(filterId, filterVersion);
 
         // 幂等 1：精确哈希已存在
         if (photoDao.existsByHash(userId, fileHash)) {
@@ -63,7 +101,8 @@ public class PhotoService {
         ObjectStorageService.StoredObject stored = storage.put(key, body);
 
         long photoId = photoDao.insert(userId, fileHash, pHash, day, stored.key(),
-                (int) stored.size(), width, height, devModel, city);
+                (int) stored.size(), width, height, devModel, city,
+                filter.filterId(), filter.filterVersion());
 
         log.info("[上传] 落库 userId={} photoId={} bytes={} key={}", userId, photoId, stored.size(), key);
         return new PhotoDtos.UploadResp(photoId, thumbUrl(photoId), (int) stored.size());
@@ -75,12 +114,17 @@ public class PhotoService {
      *
      * <p>与 H5 的区别：H5 在本地算哈希后先 check 再传、命中重复一字节不传；
      * App 的 service 层没有 DOM/canvas，所以由服务端解码算哈希，重复的照片会浪费一次缩略图上传（约 150KB）。</p>
+     *
+     * <p>{@code filterId / filterVersion} 是冲印风格（可选），规则与 {@link #saveThumb} 完全一致；
+     * 校验放在去重判定之前（不合法先 4001，不做无用的解码与哈希）。</p>
      */
     public ImportDtos.AppUploadResp appUpload(long userId, byte[] body, LocalDate shotDay,
-                                              int width, int height, String devModel, String city) {
+                                              int width, int height, String devModel, String city,
+                                              String filterId, Integer filterVersion) {
         if (body == null || body.length == 0) {
             throw BizException.param("缩略图内容为空");
         }
+        FilterSetting filter = normalizeFilter(filterId, filterVersion);
         String fileHash = ImageHashUtil.sha256Prefix32(body);
         String pHash = ImageHashUtil.boxHash(body);
         LocalDate day = shotDay == null ? LocalDate.now() : shotDay;
@@ -94,7 +138,8 @@ public class PhotoService {
             log.info("[App导入] 重复（相似）userId={} hash={} similar={}", userId, fileHash, similar);
             return new ImportDtos.AppUploadResp("DUP_SIMILAR", null, similar, null);
         }
-        PhotoDtos.UploadResp saved = saveThumb(userId, fileHash, pHash, day, body, width, height, devModel, city);
+        PhotoDtos.UploadResp saved = saveThumb(userId, fileHash, pHash, day, body, width, height,
+                devModel, city, filter.filterId(), filter.filterVersion());
         return new ImportDtos.AppUploadResp("NEW", saved.photoId(), null, saved.thumbSize());
     }
 
@@ -161,7 +206,9 @@ public class PhotoService {
                         b.count(),
                         b.firstDay() == null ? null : b.firstDay().format(DAY),
                         b.lastDay() == null ? null : b.lastDay().format(DAY),
-                        b.coverPhotoId()))
+                        b.coverPhotoId(),
+                        b.coverFilterId(),
+                        b.coverFilterVersion()))
                 .toList();
         int totalPhotos = buckets.stream().mapToInt(PhotoDao.PlaceBucket::count).sum();
         return new PhotoDtos.PlaceListResp(places, places.size(), totalPhotos);
@@ -215,6 +262,14 @@ public class PhotoService {
      * ② 今天刚导入的照片被当成「今天没拍」的兜底（因为那年今日只查往年），文案和事实不符。</p>
      */
     public PhotoDtos.MemoryResp memory(long userId, LocalDate today) {
+        // 0) 预计算物化读取（SPEC 2026-12-22 §0 第 7 条）：有当天行且取到照片就直接用，省掉实时跨年扫描。
+        //    物化行缺失 / 解析不出来 / 照片全被删 → 返回 null，落到下面完全不变的实时三分支。
+        List<PhotoDao.PhotoRow> materialized = materializedMemory(userId, today);
+        if (materialized != null) {
+            int yearsAgo = today.getYear() - materialized.get(0).shotDay().getYear();
+            return new PhotoDtos.MemoryResp(false, null, yearsAgo,
+                    materialized.stream().map(this::toView).toList());
+        }
         // 1) 往年同月同日（可能有多年，从近到远）
         List<PhotoDao.PhotoRow> past = photoDao.sameDayPastYears(userId, today, DAY_LIMIT);
         if (!past.isEmpty()) {
@@ -236,6 +291,243 @@ public class PhotoService {
         List<PhotoDao.PhotoRow> latest = photoDao.byDay(userId, latestDay, DAY_LIMIT);
         return new PhotoDtos.MemoryResp(true, latestDay.format(DAY), 0,
                 latest.stream().map(this::toView).toList());
+    }
+
+    /**
+     * 读预计算结果（{@code pr_memory_push} 当天行）并还原成照片行；<b>不可用就返回 null</b>。
+     *
+     * <p>返回 null 的四种情况（都交给 {@link #memory} 回落到实时三分支）：
+     * ① 没有当天行（Job 漏跑 / 启动补偿也没跑，或那天本来就没回忆所以没写行）；
+     * ② {@code photo_ids} 解析不出任何 id（脏数据 / 空串）；
+     * ③ 按 id 取照片后为空（照片全被删了 / 被判重复）；
+     * ④ 读物化表本身出错（表不存在、DB 抖动）—— 物化只是读优化，<b>不能因此把 /api/memory/today 弄成 5000</b>。</p>
+     *
+     * <p>顺序：{@code byIds} 已按 {@code photo_ids} 的顺序重排（= 预计算时的 shot_day DESC, id DESC）；
+     * 过滤（{@code deleted = 0 AND dup_of IS NULL}）在 SQL 里做，被删的照片自然从结果里消失，
+     * 剩下的顺序不变。</p>
+     */
+    private List<PhotoDao.PhotoRow> materializedMemory(long userId, LocalDate today) {
+        try {
+            PhotoDao.MemoryPushRow row = photoDao.findMemoryPush(userId, today);
+            if (row == null) {
+                return null;
+            }
+            List<Long> ids = parsePhotoIds(row.photoIds());
+            if (ids.isEmpty()) {
+                return null;
+            }
+            List<PhotoDao.PhotoRow> rows = photoDao.byIds(userId, ids);
+            if (rows.isEmpty() || rows.get(0).shotDay() == null) {
+                return null;
+            }
+            log.debug("[回忆] 命中预计算 userId={} day={} photos={}", userId, today, rows.size());
+            return rows;
+        } catch (Exception e) {
+            log.warn("[回忆] 预计算读取失败，回退实时查询: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 解析物化行里的 {@code photo_ids}（逗号分隔）：忽略空白与非法片段，<b>不抛异常</b>。
+     *
+     * <p>物化数据是内部写的，但要防手工改库 / 半截写入：一个解析不了的片段不应该让整天的回忆读不出来，
+     * 大不了少一张（剩下的仍按原顺序给）。</p>
+     */
+    private List<Long> parsePhotoIds(String photoIds) {
+        if (photoIds == null || photoIds.isBlank()) {
+            return List.of();
+        }
+        List<Long> ids = new ArrayList<>();
+        for (String part : photoIds.split(",")) {
+            // 脏数据（手工改库塞几千个 id）不该生成超长 IN (...)：按当天上限截断（CR NIT-2）。
+            // photo_ids 是预计算写的，正常永远 <= MEMORY_PRECOMPUTE_LIMIT(20)，这里只是兜底。
+            if (ids.size() >= DAY_LIMIT) {
+                log.warn("[回忆] 物化 photo_ids 超过上限({})，已截断（多余 id 丢弃）", DAY_LIMIT);
+                break;
+            }
+            String s = part.trim();
+            if (s.isEmpty()) {
+                continue;
+            }
+            try {
+                ids.add(Long.parseLong(s));
+            } catch (NumberFormatException e) {
+                log.warn("[回忆] 物化 photo_ids 含非法片段，已忽略: {}", s);
+            }
+        }
+        return ids;
+    }
+
+    /* ---------------- 回忆弹窗（每天最多一次，SPEC 2026-12-22） ---------------- */
+
+    /**
+     * 首页「那年今日」弹窗：判定有没有回忆 + 组织文案素材 + 用 Redis 占当天唯一的位。
+     *
+     * <ol>
+     *   <li><b>只认「往年同月同日」</b>：{@link PhotoDao#sameDayPastYears} 为空就直接 {@code show=false}，
+     *       <b>不占 Redis key</b>（今天刚导入的照片、兜底最近一天都不弹，不然「N 年前的今天」是假话）；</li>
+     *   <li>取最近一年那批（结果按 shot_day DESC 排好，第一条就是最近的年份）算文案素材：
+     *       {@code yearsAgo = 今天年 - latestYear}、{@code count = 该批张数}、
+     *       {@code city = 该批里非空白城市的众数}（并列取先出现的，全空白为 null）；</li>
+     *   <li>最后才 {@link RecallPopupService#tryClaim}：抢到位才 {@code show=true}。
+     *       <b>顺序不能反</b> —— 先查再占，没回忆的用户不会白白消耗 key；
+     *       Redis 异常时 tryClaim 返回 false（fail-closed），这里只回 {@code show=false}，不抛 5000。</li>
+     * </ol>
+     *
+     * <p>口径只依赖实时查询，<b>不依赖预计算是否成功</b>（漏跑也不影响弹窗，见 SPEC §0 第 6 条）。</p>
+     */
+    public PhotoDtos.RecallPopupResp claimRecallPopup(long userId, LocalDate today) {
+        // shot_day 在 schema 里是 NOT NULL；这里统一判一次空（CR NIT-1），后面的 latestYear 与 batch
+        // 过滤都不再各自判，风格保持一致（全为 null 时等价于「没有往年同月同日回忆」）。
+        List<PhotoDao.PhotoRow> past = photoDao.sameDayPastYears(userId, today, DAY_LIMIT).stream()
+                .filter(r -> r.shotDay() != null)
+                .toList();
+        if (past.isEmpty()) {
+            log.debug("[弹窗] 无往年同月同日回忆，不弹 userId={} day={}", userId, today);
+            return new PhotoDtos.RecallPopupResp(false, null, null, 0);
+        }
+        int latestYear = past.get(0).shotDay().getYear();
+        List<PhotoDao.PhotoRow> batch = past.stream()
+                .filter(r -> r.shotDay().getYear() == latestYear)
+                .toList();
+        int yearsAgo = today.getYear() - latestYear;
+        int count = batch.size();
+        String city = modeCity(batch);
+        if (!recallPopupService.tryClaim(userId, today)) {
+            return new PhotoDtos.RecallPopupResp(false, null, null, 0);
+        }
+        log.info("[弹窗] 可弹 userId={} day={} yearsAgo={} city={} count={}",
+                userId, today, yearsAgo, city, count);
+        return new PhotoDtos.RecallPopupResp(true, yearsAgo, city, count);
+    }
+
+    /**
+     * 该批照片里「非空白城市」的众数；并列取先出现的那个；全空白返回 null。
+     *
+     * <p>空白判定沿用 {@link #trimSpaces}（只剥 0x20，与 MySQL {@code TRIM(city)} / 地点桶口径一致）：
+     * null、空串、只含空格都算空白，<b>不参与投票</b>；返回值是剥过空格的原文。</p>
+     *
+     * <p>用 {@link LinkedHashMap} 保序 + 严格大于比较，所以并列时天然取先出现的那个（结果确定，
+     * 不依赖 hash 顺序）。</p>
+     */
+    private static String modeCity(List<PhotoDao.PhotoRow> rows) {
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (PhotoDao.PhotoRow r : rows) {
+            String city = trimSpaces(r.city());
+            if (city.isEmpty()) {
+                continue;
+            }
+            counts.merge(city, 1, Integer::sum);
+        }
+        String best = null;
+        int bestCount = 0;
+        for (Map.Entry<String, Integer> e : counts.entrySet()) {
+            if (e.getValue() > bestCount) {
+                best = e.getKey();
+                bestCount = e.getValue();
+            }
+        }
+        return best;
+    }
+
+    /* ---------------- 那年今日预计算（pr_memory_push 物化，SPEC 2026-12-22 §一.5） ---------------- */
+
+    /** 物化行里最多存多少张（与表注释、SPEC §0 第 5 条一致）。 */
+    private static final int MEMORY_PRECOMPUTE_LIMIT = 20;
+
+    /**
+     * {@code pr_memory_push.years} 的列宽（{@code VARCHAR(50)}，见 schema.sql）。
+     *
+     * <p>去重年份按升序逗号拼接，11 个不同年份就是 54 字符，写进去在 MySQL 严格模式下是
+     * {@code Data too long} → 整行写不进、该用户当天永远没有物化行（CR MINOR-2）。
+     * 所以拼接时按这个长度上限收敛，超出的年份丢掉并 warn（不改表结构 / 不改 DDL）。</p>
+     */
+    private static final int MEMORY_YEARS_MAX_LEN = 50;
+
+    /** 活跃窗口：{@code last_open >= day - 30 天}（见 {@link PhotoDao#activeUserIds}）。 */
+    private static final int MEMORY_ACTIVE_WINDOW_DAYS = 30;
+
+    /**
+     * 为某天算一遍所有活跃用户的「那年今日」并写进 {@code pr_memory_push}（幂等）。
+     *
+     * <p>口径（SPEC §0 第 5 条）：对每个活跃用户算 {@code sameDayPastYears(userId, day, 20)} ——</p>
+     * <ul>
+     *   <li>空 → <b>跳过、不写行</b>（那天没有回忆的用户在物化表里就没有记录，
+     *       读路径查不到行会落回实时逻辑，语义不变）；</li>
+     *   <li>否则 {@code photo_ids} = 按查询顺序（shot_day DESC, id DESC）逗号拼接，上限 20；
+     *       {@code years} = 去重年份升序逗号拼接（如 {@code 2019,2022}）；</li>
+     *   <li>{@code upsertMemoryPush}：唯一键 {@code (user_id, day)} 幂等，重算只覆盖这两列，
+     *       <b>{@code pushed_at} 不动</b>（推送标记不被预计算顺手改掉）。</li>
+     * </ul>
+     *
+     * <p>单个用户失败（DB 抖动、脏数据）只记 warn 继续下一个：定时 Job / 启动补偿跑一半挂掉的话，
+     * 后面所有用户当天都没有物化行，损失比「少一个用户」大得多。整个方法的异常（比如
+     * {@code activeUserIds} 就炸了）往上层抛，由 Job / admin 接口去记日志或报错。</p>
+     *
+     * @return {@code {day, activeUsers, written}}：参与计算的活跃用户数、实际写入/更新的行数
+     */
+    public PhotoDtos.MemoryComputeResp computeMemoryForDay(LocalDate day) {
+        List<Long> active = photoDao.activeUserIds(day, MEMORY_ACTIVE_WINDOW_DAYS);
+        String dayStr = day.format(DateTimeFormatter.ISO_LOCAL_DATE);
+        int written = 0;
+        for (Long userId : active) {
+            try {
+                List<PhotoDao.PhotoRow> rows =
+                        photoDao.sameDayPastYears(userId, day, MEMORY_PRECOMPUTE_LIMIT);
+                if (rows.isEmpty()) {
+                    continue;
+                }
+                String photoIds = rows.stream()
+                        .map(r -> String.valueOf(r.id()))
+                        .collect(Collectors.joining(","));
+                String years = joinYearsWithinLimit(rows, userId, dayStr);
+                photoDao.upsertMemoryPush(userId, day, photoIds, years);
+                written++;
+            } catch (Exception e) {
+                log.warn("[预计算] 单用户失败 userId={} day={} msg={}", userId, dayStr, e.getMessage());
+            }
+        }
+        log.info("[预计算] day={} active={} written={}", dayStr, active.size(), written);
+        return new PhotoDtos.MemoryComputeResp(dayStr, active.size(), written);
+    }
+
+    /**
+     * 把这批照片的年份<b>去重、升序</b>后逗号拼接，结果保证不超过
+     * {@link #MEMORY_YEARS_MAX_LEN}（{@code years} 列宽 50）。
+     *
+     * <p>按年份升序累加，只收录「拼进去之后总长度仍 ≤ 50」的年份；被丢掉的年份不再参与拼接，
+     * 并在该用户被丢弃时打<b>一次</b> warn（带 userId / day / 被丢弃的年份），便于事后发现
+     * 「某个用户在同一天有十几年回忆」这种数据。物化行的用途是加速读路径（读不到就回落实时），
+     * 所以宁可丢掉靠后的年份也要让这一行能写进去，不能因此整行插入失败。</p>
+     */
+    private static String joinYearsWithinLimit(List<PhotoDao.PhotoRow> rows, long userId, String dayStr) {
+        List<Integer> years = rows.stream()
+                .filter(r -> r.shotDay() != null)
+                .map(r -> r.shotDay().getYear())
+                .distinct()
+                .sorted()
+                .toList();
+        StringBuilder sb = new StringBuilder();
+        List<Integer> dropped = new ArrayList<>();
+        for (Integer year : years) {
+            String token = String.valueOf(year);
+            // 非第一个年份要多占一个逗号
+            int need = token.length() + (sb.length() == 0 ? 0 : 1);
+            if (sb.length() + need > MEMORY_YEARS_MAX_LEN) {
+                dropped.add(year);
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(token);
+        }
+        if (!dropped.isEmpty()) {
+            log.warn("[预计算] years 超过列宽({})，已丢弃靠后的年份 userId={} day={} dropped={}",
+                    MEMORY_YEARS_MAX_LEN, userId, dayStr, dropped);
+        }
+        return sb.toString();
     }
 
     /* ---------------- 缩略图 ---------------- */
@@ -275,17 +567,145 @@ public class PhotoService {
         log.info("[删除] userId={} photoId={} day={}", userId, photoId, row.shotDay());
     }
 
+    /* ---------------- 冲印风格滤镜（非破坏性，SPEC 2026-12-22） ---------------- */
+
+    /**
+     * 改一张照片的冲印风格：只改 {@code filter_id / filter_version} 两列，
+     * <b>缩略图字节不动</b>、{@code file_hash/phash} 不重算，所以去重、计数、排序口径全不受影响。
+     *
+     * <p>入参归一（见 {@link #normalizeFilter}）：</p>
+     * <ol>
+     *   <li>{@code filterId} 为 null / 空白 → 清成原片（两列写 NULL，version 忽略）；</li>
+     *   <li>否则 {@code filterId} 必须在白名单（{@code recall.filters.allowed}）里，
+     *       {@code filterVersion} 必须是 1..255 的整数，否则 4001；</li>
+     *   <li>{@code dao.updateFilter} 返回 0 → 抛与 {@link #delete} 完全一致的
+     *       「照片不存在」（{@code PARAM_INVALID} / 4001），不新增错误码：别人的照片、不存在的 id、
+     *       已删的 id 都落到这里。</li>
+     * </ol>
+     *
+     * <p>幂等：同值重复 PUT 仍然返回 code=0（MySQL 驱动默认 {@code useAffectedRows=false}，
+     * 影响行数是「匹配行数」，值没变也返回 1）。</p>
+     */
+    public PhotoDtos.PhotoFilterResp setFilter(long userId, long photoId, String filterId, Integer filterVersion) {
+        FilterSetting target = normalizeFilter(filterId, filterVersion);
+        int affected = photoDao.updateFilter(userId, photoId, target.filterId(), target.filterVersion());
+        if (affected == 0) {
+            throw new BizException(com.ysj.photorecall.common.ErrorCode.PARAM_INVALID, "照片不存在");
+        }
+        log.info("[滤镜] userId={} photoId={} filterId={} version={}",
+                userId, photoId, target.filterId(), target.filterVersion());
+        return new PhotoDtos.PhotoFilterResp(photoId, target.filterId(), target.filterVersion());
+    }
+
     /* ---------------- 内部 ---------------- */
 
     private PhotoDtos.PhotoView toView(PhotoDao.PhotoRow r) {
         return new PhotoDtos.PhotoView(
                 r.id(),
                 r.shotDay() == null ? null : r.shotDay().format(DAY),
-                r.city(), r.devModel(), thumbUrl(r.id()));
+                r.city(), r.devModel(), thumbUrl(r.id()),
+                r.filterId(), r.filterVersion());
     }
 
     private String thumbUrl(long photoId) {
         return "/api/photo/" + photoId + "/thumb";
+    }
+
+    /**
+     * 滤镜入参的归一 + 校验：{@code PUT /api/photo/{id}/filter} 与两条上传路径共用这一份规则，
+     * 避免三处各写一遍导致口径漂移。
+     *
+     * <p>大小写：{@code filterId} 先 trim 再转小写后进白名单比对，落库也存小写（{@code "Silver"} → {@code "silver"}）；
+     * 白名单同样按小写归一，所以比对是大小写不敏感的。{@code filterId} 为 null / 空白 = 清成原片，
+     * 此时 {@code filterVersion} 直接忽略（传了不校验、不落库）。</p>
+     */
+    private FilterSetting normalizeFilter(String filterId, Integer filterVersion) {
+        if (filterId == null || filterId.isBlank()) {
+            return new FilterSetting(null, null);
+        }
+        String id = filterId.trim().toLowerCase(Locale.ROOT);
+        if (!allowedFilterIds().contains(id)) {
+            // 文案里只回显前 32 个字符（NIT-2）：用户输入可能极长，不原样回吐整串
+            String shown = filterId.length() > 32 ? filterId.substring(0, 32) + "…" : filterId;
+            throw BizException.param("不支持的滤镜：" + shown);
+        }
+        if (filterVersion == null || filterVersion < 1 || filterVersion > 255) {
+            throw BizException.param("filterVersion 必须是 1..255 的整数");
+        }
+        return new FilterSetting(id, filterVersion);
+    }
+
+    /**
+     * 取白名单（启动时算好的缓存，内容等价于：application.yml 的
+     * {@code recall.filters.allowed} 按逗号拆 + trim + 小写，去空项、保序去重）。
+     *
+     * <p>{@code ids == null} 只可能出现在「没经过 Spring 容器、直接 new 出来」的场景（单测），
+     * 那时按需补算一次再缓存，不进热路径。</p>
+     */
+    private Set<String> allowedFilterIds() {
+        Set<String> ids = allowedFilterIds;
+        if (ids == null) {
+            ids = computeAllowedFilterIds();
+            allowedFilterIds = ids;
+        }
+        return ids;
+    }
+
+    /** 真正做拆分的那一次计算；只在 {@link #initAllowedFilterIds()} 里跑（正常启动就一次）。 */
+    private Set<String> computeAllowedFilterIds() {
+        Set<String> ids = new LinkedHashSet<>();
+        if (allowedFiltersRaw != null) {
+            for (String part : allowedFiltersRaw.split(",")) {
+                String id = part.trim().toLowerCase(Locale.ROOT);
+                if (!id.isEmpty()) {
+                    ids.add(id);
+                }
+            }
+        }
+        // 不可变：缓存一旦发布就不再改，避免调用方（或后续代码）误改到共享集合
+        return Collections.unmodifiableSet(ids);
+    }
+
+    /**
+     * 把请求里的 {@code filterVersion} 归一成 Integer —— JSON 里可能是数字、表单里只能是字符串。
+     *
+     * <p>{@code null} / 空串 → {@code null}（= 未传，交给 {@link #normalizeFilter} 按「缺 version」判）；
+     * 数字或纯数字字符串 → Integer；其它（{@code "abc"}、{@code 1.5}、布尔、对象）→ 4001。
+     * 范围（1..255）不在这里判，统一由 {@link #normalizeFilter} 判，保证「清空时 version 被忽略」。
+     * 上界 255 来自列类型 {@code pr_photo.filter_version TINYINT UNSIGNED}（上限 255）：
+     * 校验必须窄于等于列宽，否则越界值活到写库阶段会变成 5000 而不是 4001。</p>
+     */
+    public static Integer parseFilterVersion(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof Integer i) {
+            return i;
+        }
+        if (raw instanceof Number n) {
+            double d = n.doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d) || d != Math.rint(d)
+                    || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE) {
+                throw BizException.param("filterVersion 必须是 1..255 的整数");
+            }
+            return (int) d;
+        }
+        if (raw instanceof String s) {
+            String t = s.trim();
+            if (t.isEmpty()) {
+                return null;
+            }
+            try {
+                return Integer.valueOf(t);
+            } catch (NumberFormatException e) {
+                throw BizException.param("filterVersion 必须是 1..255 的整数");
+            }
+        }
+        throw BizException.param("filterVersion 必须是 1..255 的整数");
+    }
+
+    /** 归一后的滤镜设置；清成原片时两个字段都是 null。 */
+    private record FilterSetting(String filterId, Integer filterVersion) {
     }
 
     private String encodeCursor(PhotoDao.PhotoRow row) {

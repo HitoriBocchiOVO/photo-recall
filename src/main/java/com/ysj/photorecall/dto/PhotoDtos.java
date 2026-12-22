@@ -14,13 +14,21 @@ public final class PhotoDtos {
     public record DeviceResp(long userId, String token) {
     }
 
-    /** 一张照片的最小展示信息。 */
+    /**
+     * 一张照片的最小展示信息。
+     *
+     * <p>冲印风格滤镜（SPEC 2026-12-22）：{@code filterId/filterVersion} 两列都 NULL = 原片。
+     * 项目开了 {@code spring.jackson.default-property-inclusion: non_null}，所以原片时这两个字段
+     * 在 JSON 里<b>自然省略</b>（不是 null），前端缺省按原片处理。</p>
+     */
     public record PhotoView(
             long id,
             String day,        // yyyy-MM-dd
             String city,
             String devModel,
-            String thumbUrl    // /api/photo/{id}/thumb
+            String thumbUrl,   // /api/photo/{id}/thumb
+            String filterId,        // 新增：vintage/cool/silver，NULL=原片 → non_null 下字段省略
+            Integer filterVersion   // 新增：滤镜定义版本，NULL=原片 → 省略
     ) {
     }
 
@@ -43,7 +51,9 @@ public final class PhotoDtos {
             int count,
             String firstDay,        // yyyy-MM-dd，该桶 MIN(shot_day)
             String lastDay,         // yyyy-MM-dd，该桶 MAX(shot_day)
-            long coverPhotoId       // 该桶最新一张（shot_day DESC, id DESC 的第一张）
+            long coverPhotoId,      // 该桶最新一张（shot_day DESC, id DESC 的第一张）
+            String coverFilterId,       // 新增：封面那张的滤镜 id，NULL=原片 → 字段省略
+            Integer coverFilterVersion  // 新增：封面那张的滤镜版本，NULL=原片 → 字段省略
     ) {
     }
 
@@ -65,6 +75,36 @@ public final class PhotoDtos {
     ) {
     }
 
+    /**
+     * {@code POST /api/memory/popup/claim} 的返回：首页「那年今日」弹窗的文案素材（后端算、前端渲染）。
+     *
+     * <p>口径（SPEC 2026-12-22 §0 第 4 条）：只看「往年同月同日」的最近一年那批 ——
+     * {@code yearsAgo = 今天年 - latestYear}、{@code count = 该批张数}、
+     * {@code city = 该批非空白城市的众数}（并列取先出现，全空白为 null）。</p>
+     *
+     * <p>{@code show=false} 时其余字段给 null / 0：项目开了 {@code non_null}，JSON 里自然省略；
+     * 前端只在 {@code show=true} 时读这些字段。</p>
+     */
+    public record RecallPopupResp(boolean show, Integer yearsAgo, String city, int count) {
+    }
+
+    /**
+     * 回忆预计算的结果（{@code POST /api/admin/job/memory-compute} 与 Job 日志用）。
+     *
+     * <p>{@code day} = 目标日 yyyy-MM-dd；{@code activeUsers} = 参与计算的活跃用户数
+     * （{@code active_flag=1 AND last_open >= day-30}）；{@code written} = 实际写入/更新的行数
+     * （没有往年同月同日照片的用户被跳过，不写行）。</p>
+     */
+    public record MemoryComputeResp(String day, int activeUsers, int written) {
+    }
+
     public record UploadResp(long photoId, String thumbUrl, int thumbSize) {
+    }
+
+    /**
+     * {@code PUT /api/photo/{id}/filter} 的返回：归一后的滤镜设置。
+     * 清成原片时 {@code filterId/filterVersion} 都是 null，在 non_null 下同样省略。
+     */
+    public record PhotoFilterResp(long photoId, String filterId, Integer filterVersion) {
     }
 }
