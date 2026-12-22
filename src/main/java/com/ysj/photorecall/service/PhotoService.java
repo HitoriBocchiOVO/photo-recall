@@ -46,6 +46,12 @@ public class PhotoService {
     @Value("${recall.filters.allowed:vintage,cool,silver}")
     private String allowedFiltersRaw;
 
+    /** 滤镜强度缺省值：{@code filterStrength} 未传 / 为 null 时按满分 100 落库（SPEC 2026-12-22 §0 第 1 条）。 */
+    private static final int DEFAULT_FILTER_STRENGTH = 100;
+
+    /** 强度非法时的统一文案（所有解析/范围失败都回这一句，不新增错误码，走 PARAM_INVALID 4001）。 */
+    private static final String FILTER_STRENGTH_MESSAGE = "filterStrength 必须是 0..100 的整数";
+
     /**
      * 白名单缓存（NIT-1）：{@code recall.filters.allowed} 是启动期常量，
      * 没必要每次调用都 split + trim + 建 Set。由 {@link #initAllowedFilterIds()} 在
@@ -64,15 +70,15 @@ public class PhotoService {
     /**
      * 保存一张缩略图（幂等：同哈希已存在直接返回已有 id，不重复落存储）。
      *
-     * <p>{@code filterId / filterVersion} 是冲印风格（可选）：校验与归一规则见
+     * <p>{@code filterId / filterVersion / filterStrength} 是冲印风格（可选）：校验与归一规则见
      * {@link #normalizeFilter}，不合法直接 4001、<b>不写存储也不落库</b>；
-     * 两者都为空 = 原片（两列 NULL）。滤镜只影响展示，<b>不改缩略图字节</b>，
-     * 去重仍然只看 {@code fileHash / pHash}。</p>
+     * {@code filterId} 为空 = 原片（三列 NULL），此时 {@code filterVersion / filterStrength} 一律忽略。
+     * 滤镜只影响展示，<b>不改缩略图字节</b>，去重仍然只看 {@code fileHash / pHash}。</p>
      */
     public PhotoDtos.UploadResp saveThumb(long userId, String fileHash, String pHash, LocalDate shotDay,
                                           byte[] body, int width, int height,
                                           String devModel, String city,
-                                          String filterId, Integer filterVersion) {
+                                          String filterId, Integer filterVersion, Integer filterStrength) {
         if (body == null || body.length == 0) {
             throw BizException.param("缩略图内容为空");
         }
@@ -84,7 +90,7 @@ public class PhotoService {
         }
         LocalDate day = shotDay == null ? LocalDate.now() : shotDay;
         // 先校验滤镜（不合法就 4001，且此时还没写对象存储、没落库）
-        FilterSetting filter = normalizeFilter(filterId, filterVersion);
+        FilterSetting filter = normalizeFilter(filterId, filterVersion, filterStrength);
 
         // 幂等 1：精确哈希已存在
         if (photoDao.existsByHash(userId, fileHash)) {
@@ -102,7 +108,7 @@ public class PhotoService {
 
         long photoId = photoDao.insert(userId, fileHash, pHash, day, stored.key(),
                 (int) stored.size(), width, height, devModel, city,
-                filter.filterId(), filter.filterVersion());
+                filter.filterId(), filter.filterVersion(), filter.filterStrength());
 
         log.info("[上传] 落库 userId={} photoId={} bytes={} key={}", userId, photoId, stored.size(), key);
         return new PhotoDtos.UploadResp(photoId, thumbUrl(photoId), (int) stored.size());
@@ -115,16 +121,16 @@ public class PhotoService {
      * <p>与 H5 的区别：H5 在本地算哈希后先 check 再传、命中重复一字节不传；
      * App 的 service 层没有 DOM/canvas，所以由服务端解码算哈希，重复的照片会浪费一次缩略图上传（约 150KB）。</p>
      *
-     * <p>{@code filterId / filterVersion} 是冲印风格（可选），规则与 {@link #saveThumb} 完全一致；
+     * <p>{@code filterId / filterVersion / filterStrength} 是冲印风格（可选），规则与 {@link #saveThumb} 完全一致；
      * 校验放在去重判定之前（不合法先 4001，不做无用的解码与哈希）。</p>
      */
     public ImportDtos.AppUploadResp appUpload(long userId, byte[] body, LocalDate shotDay,
                                               int width, int height, String devModel, String city,
-                                              String filterId, Integer filterVersion) {
+                                              String filterId, Integer filterVersion, Integer filterStrength) {
         if (body == null || body.length == 0) {
             throw BizException.param("缩略图内容为空");
         }
-        FilterSetting filter = normalizeFilter(filterId, filterVersion);
+        FilterSetting filter = normalizeFilter(filterId, filterVersion, filterStrength);
         String fileHash = ImageHashUtil.sha256Prefix32(body);
         String pHash = ImageHashUtil.boxHash(body);
         LocalDate day = shotDay == null ? LocalDate.now() : shotDay;
@@ -139,7 +145,7 @@ public class PhotoService {
             return new ImportDtos.AppUploadResp("DUP_SIMILAR", null, similar, null);
         }
         PhotoDtos.UploadResp saved = saveThumb(userId, fileHash, pHash, day, body, width, height,
-                devModel, city, filter.filterId(), filter.filterVersion());
+                devModel, city, filter.filterId(), filter.filterVersion(), filter.filterStrength());
         return new ImportDtos.AppUploadResp("NEW", saved.photoId(), null, saved.thumbSize());
     }
 
@@ -208,7 +214,8 @@ public class PhotoService {
                         b.lastDay() == null ? null : b.lastDay().format(DAY),
                         b.coverPhotoId(),
                         b.coverFilterId(),
-                        b.coverFilterVersion()))
+                        b.coverFilterVersion(),
+                        filterStrengthForView(b.coverFilterId(), b.coverFilterStrength())))
                 .toList();
         int totalPhotos = buckets.stream().mapToInt(PhotoDao.PlaceBucket::count).sum();
         return new PhotoDtos.PlaceListResp(places, places.size(), totalPhotos);
@@ -570,31 +577,35 @@ public class PhotoService {
     /* ---------------- 冲印风格滤镜（非破坏性，SPEC 2026-12-22） ---------------- */
 
     /**
-     * 改一张照片的冲印风格：只改 {@code filter_id / filter_version} 两列，
+     * 改一张照片的冲印风格：只改 {@code filter_id / filter_version / filter_strength} 三列，
      * <b>缩略图字节不动</b>、{@code file_hash/phash} 不重算，所以去重、计数、排序口径全不受影响。
      *
      * <p>入参归一（见 {@link #normalizeFilter}）：</p>
      * <ol>
-     *   <li>{@code filterId} 为 null / 空白 → 清成原片（两列写 NULL，version 忽略）；</li>
+     *   <li>{@code filterId} 为 null / 空白 → 清成原片（三列写 NULL，version 与 strength 忽略）；</li>
      *   <li>否则 {@code filterId} 必须在白名单（{@code recall.filters.allowed}）里，
-     *       {@code filterVersion} 必须是 1..255 的整数，否则 4001；</li>
+     *       {@code filterVersion} 必须是 1..255 的整数、{@code filterStrength} 必须是 0..100 的整数
+     *       （缺省/null = 100），否则 4001；</li>
      *   <li>{@code dao.updateFilter} 返回 0 → 抛与 {@link #delete} 完全一致的
      *       「照片不存在」（{@code PARAM_INVALID} / 4001），不新增错误码：别人的照片、不存在的 id、
      *       已删的 id 都落到这里。</li>
      * </ol>
      *
      * <p>幂等：同值重复 PUT 仍然返回 code=0（MySQL 驱动默认 {@code useAffectedRows=false}，
-     * 影响行数是「匹配行数」，值没变也返回 1）。</p>
+     * 影响行数是「匹配行数」，值没变也返回 1）；只改 strength（同 id/version）同样落库。</p>
      */
-    public PhotoDtos.PhotoFilterResp setFilter(long userId, long photoId, String filterId, Integer filterVersion) {
-        FilterSetting target = normalizeFilter(filterId, filterVersion);
-        int affected = photoDao.updateFilter(userId, photoId, target.filterId(), target.filterVersion());
+    public PhotoDtos.PhotoFilterResp setFilter(long userId, long photoId, String filterId,
+                                               Integer filterVersion, Integer filterStrength) {
+        FilterSetting target = normalizeFilter(filterId, filterVersion, filterStrength);
+        int affected = photoDao.updateFilter(userId, photoId,
+                target.filterId(), target.filterVersion(), target.filterStrength());
         if (affected == 0) {
             throw new BizException(com.ysj.photorecall.common.ErrorCode.PARAM_INVALID, "照片不存在");
         }
-        log.info("[滤镜] userId={} photoId={} filterId={} version={}",
-                userId, photoId, target.filterId(), target.filterVersion());
-        return new PhotoDtos.PhotoFilterResp(photoId, target.filterId(), target.filterVersion());
+        log.info("[滤镜] userId={} photoId={} filterId={} version={} strength={}",
+                userId, photoId, target.filterId(), target.filterVersion(), target.filterStrength());
+        return new PhotoDtos.PhotoFilterResp(photoId, target.filterId(),
+                target.filterVersion(), target.filterStrength());
     }
 
     /* ---------------- 内部 ---------------- */
@@ -604,7 +615,23 @@ public class PhotoService {
                 r.id(),
                 r.shotDay() == null ? null : r.shotDay().format(DAY),
                 r.city(), r.devModel(), thumbUrl(r.id()),
-                r.filterId(), r.filterVersion());
+                r.filterId(), r.filterVersion(),
+                filterStrengthForView(r.filterId(), r.filterStrength()));
+    }
+
+    /**
+     * 展示口径的滤镜强度（{@code PhotoView} 与 {@code PlaceSummary} 共用这一条规则）：
+     * <ul>
+     *   <li>原片（{@code filterId == null}）→ {@code null}（{@code non_null} 下 JSON 省略该字段）；</li>
+     *   <li>有滤镜但库里 {@code filter_strength} 为 {@code NULL}（存量行 / 老接口写的）→ <b>100</b>（默认满强度）；</li>
+     *   <li>否则原值（<b>0 是合法强度</b>，不能当缺省处理）。</li>
+     * </ul>
+     */
+    private static Integer filterStrengthForView(String filterId, Integer filterStrength) {
+        if (filterId == null) {
+            return null;
+        }
+        return filterStrength == null ? 100 : filterStrength;
     }
 
     private String thumbUrl(long photoId) {
@@ -617,11 +644,16 @@ public class PhotoService {
      *
      * <p>大小写：{@code filterId} 先 trim 再转小写后进白名单比对，落库也存小写（{@code "Silver"} → {@code "silver"}）；
      * 白名单同样按小写归一，所以比对是大小写不敏感的。{@code filterId} 为 null / 空白 = 清成原片，
-     * 此时 {@code filterVersion} 直接忽略（传了不校验、不落库）。</p>
+     * 此时 {@code filterVersion / filterStrength} 直接忽略（传了不校验、不落库，三列一起写 NULL）。</p>
+     *
+     * <p>强度（SPEC 2026-12-22 第 2 批 §0 第 4 条）：{@code null} = 未传 → <b>100</b>（默认满强度）；
+     * 给了就必须是 0..100 的整数（数值的解析与范围校验在 {@link #parseFilterStrength}，
+     * 这里再兜一次范围，保证写进 {@code TINYINT UNSIGNED} 列的值一定在 0..100，
+     * 否则越界值会变成 5000 而不是 4001）。{@code 0} 是合法强度（视觉等于原片，但保留所选滤镜）。</p>
      */
-    private FilterSetting normalizeFilter(String filterId, Integer filterVersion) {
+    private FilterSetting normalizeFilter(String filterId, Integer filterVersion, Integer filterStrength) {
         if (filterId == null || filterId.isBlank()) {
-            return new FilterSetting(null, null);
+            return new FilterSetting(null, null, null);
         }
         String id = filterId.trim().toLowerCase(Locale.ROOT);
         if (!allowedFilterIds().contains(id)) {
@@ -632,7 +664,13 @@ public class PhotoService {
         if (filterVersion == null || filterVersion < 1 || filterVersion > 255) {
             throw BizException.param("filterVersion 必须是 1..255 的整数");
         }
-        return new FilterSetting(id, filterVersion);
+        if (filterStrength == null) {
+            return new FilterSetting(id, filterVersion, DEFAULT_FILTER_STRENGTH);
+        }
+        if (filterStrength < 0 || filterStrength > 100) {
+            throw BizException.param(FILTER_STRENGTH_MESSAGE);
+        }
+        return new FilterSetting(id, filterVersion, filterStrength);
     }
 
     /**
@@ -704,8 +742,54 @@ public class PhotoService {
         throw BizException.param("filterVersion 必须是 1..255 的整数");
     }
 
-    /** 归一后的滤镜设置；清成原片时两个字段都是 null。 */
-    private record FilterSetting(String filterId, Integer filterVersion) {
+    /**
+     * 把请求里的 {@code filterStrength} 归一成 Integer —— 与 {@link #parseFilterVersion} 同一套解析口径
+     * （JSON 里可能是数字，表单里只能是字符串）。
+     *
+     * <p>接受：{@code null} / 空白串 → {@code null}（= 未传，交给 {@link #normalizeFilter} 按 100 兜底）；
+     * 整数数值（{@code 60}、{@code 50L}）与整数值浮点（{@code 50.0}，但 {@code 1.5} 不行）；
+     * 整数字符串（{@code "50"}、{@code " 50 "}）。<br>
+     * 拒绝（一律 4001「filterStrength 必须是 0..100 的整数」）：越界（{@code -1}、{@code 101}）、
+     * 小数（{@code 1.5}）、非数字串（{@code "abc"}）、布尔（{@code true/false}）、对象/数组等。
+     * 范围（0..100）也在这里判：强度不像 version 那样有「清空时忽略」的语义分叉 —— 控制器只在
+     * {@code filterId} 非空时才调本方法，清空路径根本不会走到这里。</p>
+     *
+     * <p>上界 100 与列类型 {@code pr_photo.filter_strength TINYINT UNSIGNED} 的上限 255 之间留了余量：
+     * 校验必须窄于等于列宽，否则越界值活到写库阶段会变成 5000 而不是 4001。</p>
+     */
+    public static Integer parseFilterStrength(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof Number n) {
+            double d = n.doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d) || d != Math.rint(d) || d < 0 || d > 100) {
+                throw BizException.param(FILTER_STRENGTH_MESSAGE);
+            }
+            return (int) d;
+        }
+        if (raw instanceof String s) {
+            String t = s.trim();
+            if (t.isEmpty()) {
+                return null;
+            }
+            int value;
+            try {
+                value = Integer.parseInt(t);
+            } catch (NumberFormatException e) {
+                throw BizException.param(FILTER_STRENGTH_MESSAGE);
+            }
+            if (value < 0 || value > 100) {
+                throw BizException.param(FILTER_STRENGTH_MESSAGE);
+            }
+            return value;
+        }
+        // 布尔 / 对象 / 数组等：都不是合法强度
+        throw BizException.param(FILTER_STRENGTH_MESSAGE);
+    }
+
+    /** 归一后的滤镜设置；清成原片时三个字段都是 null。 */
+    private record FilterSetting(String filterId, Integer filterVersion, Integer filterStrength) {
     }
 
     private String encodeCursor(PhotoDao.PhotoRow row) {

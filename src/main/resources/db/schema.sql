@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS pr_photo (
     dup_of      BIGINT       NULL COMMENT '被判为重复时指向保留的那张',
     filter_id      VARCHAR(16)       NULL COMMENT '冲印风格滤镜 id（vintage/cool/silver），NULL=原片；非破坏性，不改缩略图字节',
     filter_version TINYINT UNSIGNED  NULL COMMENT '滤镜定义版本（1..255），与 filter_id 同时为 NULL 或同时非空',
+    filter_strength TINYINT UNSIGNED NULL COMMENT '滤镜强度 0..100，NULL=100（存量/默认满强度）',
     create_time DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uk_pr_photo_hash (user_id, file_hash),
     KEY idx_pr_photo_timeline (user_id, shot_day DESC, id DESC),

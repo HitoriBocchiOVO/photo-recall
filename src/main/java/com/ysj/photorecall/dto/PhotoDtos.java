@@ -20,6 +20,11 @@ public final class PhotoDtos {
      * <p>冲印风格滤镜（SPEC 2026-12-22）：{@code filterId/filterVersion} 两列都 NULL = 原片。
      * 项目开了 {@code spring.jackson.default-property-inclusion: non_null}，所以原片时这两个字段
      * 在 JSON 里<b>自然省略</b>（不是 null），前端缺省按原片处理。</p>
+     *
+     * <p>滤镜强度（SPEC 2026-12-22 §0 第 4 条）：{@code filterStrength} 是 0..100 的整数。
+     * <b>语义</b>：原片（{@code filterId == null}）→ null（non_null 下省略）；有滤镜但库里
+     * {@code filter_strength} 为 NULL（存量行）→ 输出 <b>100</b>（默认满强度）；否则原值。
+     * {@code 0} 是合法值（视觉等于原片，但滤镜选择仍然保留），不能当"缺省"处理。</p>
      */
     public record PhotoView(
             long id,
@@ -28,7 +33,8 @@ public final class PhotoDtos {
             String devModel,
             String thumbUrl,   // /api/photo/{id}/thumb
             String filterId,        // 新增：vintage/cool/silver，NULL=原片 → non_null 下字段省略
-            Integer filterVersion   // 新增：滤镜定义版本，NULL=原片 → 省略
+            Integer filterVersion,  // 新增：滤镜定义版本，NULL=原片 → 省略
+            Integer filterStrength  // 新增：滤镜强度 0..100，NULL=原片 → 省略（存量行读出来按 100）
     ) {
     }
 
@@ -53,7 +59,8 @@ public final class PhotoDtos {
             String lastDay,         // yyyy-MM-dd，该桶 MAX(shot_day)
             long coverPhotoId,      // 该桶最新一张（shot_day DESC, id DESC 的第一张）
             String coverFilterId,       // 新增：封面那张的滤镜 id，NULL=原片 → 字段省略
-            Integer coverFilterVersion  // 新增：封面那张的滤镜版本，NULL=原片 → 字段省略
+            Integer coverFilterVersion, // 新增：封面那张的滤镜版本，NULL=原片 → 字段省略
+            Integer coverFilterStrength // 新增：封面那张的滤镜强度 0..100（规则同 PhotoView：NULL=原片省略，存量 NULL→100）
     ) {
     }
 
@@ -104,7 +111,8 @@ public final class PhotoDtos {
     /**
      * {@code PUT /api/photo/{id}/filter} 的返回：归一后的滤镜设置。
      * 清成原片时 {@code filterId/filterVersion} 都是 null，在 non_null 下同样省略。
+     * {@code filterStrength} 是归一后的强度（0..100，缺省 100）；清成原片时同样是 null（省略）。
      */
-    public record PhotoFilterResp(long photoId, String filterId, Integer filterVersion) {
+    public record PhotoFilterResp(long photoId, String filterId, Integer filterVersion, Integer filterStrength) {
     }
 }

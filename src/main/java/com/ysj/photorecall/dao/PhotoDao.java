@@ -35,7 +35,8 @@ public class PhotoDao {
             rs.getInt("width"),
             rs.getInt("height"),
             rs.getString("filter_id"),
-            nullableInt(rs, "filter_version"));
+            nullableInt(rs, "filter_version"),
+            nullableInt(rs, "filter_strength"));
 
     /**
      * 可空整数列的安全读法：{@code TINYINT UNSIGNED NULL} 用 {@code getInt} 读成 0 分不清
@@ -64,17 +65,23 @@ public class PhotoDao {
                 userId, partNo, partValue, limit);
     }
 
-    /** 插入照片并返回 id；同时写四个 pHash 桶和一个按天聚合。 */
+    /**
+     * 插入照片并返回 id；同时写四个 pHash 桶和一个按天聚合。
+     *
+     * <p>{@code filterId/filterVersion/filterStrength} 三列一起写（SPEC 2026-12-22 §0 第 4 条）：
+     * 原片时三个都是 null；有滤镜时 strength 是归一后的 0..100（缺省 100 由 service 兜底）。</p>
+     */
     public long insert(long userId, String fileHash, String phash, LocalDate shotDay,
                        String thumbKey, int thumbSize, int width, int height,
                        String devModel, String city,
-                       String filterId, Integer filterVersion) {
+                       String filterId, Integer filterVersion, Integer filterStrength) {
         KeyHolder kh = new GeneratedKeyHolder();
         jdbc.update(con -> {
             var ps = con.prepareStatement(
                     "INSERT INTO pr_photo (user_id, file_hash, phash, shot_day, shot_time, tz_offset, "
-                            + "width, height, thumb_key, thumb_size, dev_model, city, filter_id, filter_version) "
-                            + "VALUES (?,?,?,?,?,480,?,?,?,?,?,?,?,?)",
+                            + "width, height, thumb_key, thumb_size, dev_model, city, "
+                            + "filter_id, filter_version, filter_strength) "
+                            + "VALUES (?,?,?,?,?,480,?,?,?,?,?,?,?,?,?)",
                     new String[]{"id"});
             ps.setLong(1, userId);
             ps.setString(2, fileHash);
@@ -92,6 +99,11 @@ public class PhotoDao {
                 ps.setNull(13, java.sql.Types.TINYINT);
             } else {
                 ps.setInt(13, filterVersion);
+            }
+            if (filterStrength == null) {
+                ps.setNull(14, java.sql.Types.TINYINT);
+            } else {
+                ps.setInt(14, filterStrength);
             }
             return ps;
         }, kh);
@@ -117,14 +129,14 @@ public class PhotoDao {
 
     public PhotoRow findById(long userId, long id) {
         List<PhotoRow> rows = jdbc.query(
-                "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version "
+                "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version, filter_strength "
                         + "FROM pr_photo WHERE user_id = ? AND id = ? AND deleted = 0", MAPPER, userId, id);
         return rows.isEmpty() ? null : rows.get(0);
     }
 
     /** 时间线游标页：shot_day desc, id desc。 */
     public List<PhotoRow> page(long userId, LocalDate cursorDay, Long cursorId, int size) {
-        String sql = "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version FROM pr_photo "
+        String sql = "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version, filter_strength FROM pr_photo "
                 + "WHERE user_id = ? AND dup_of IS NULL AND deleted = 0 "
                 + (cursorDay == null ? "" : "AND (shot_day < ? OR (shot_day = ? AND id < ?)) ")
                 + "ORDER BY shot_day DESC, id DESC LIMIT ?";
@@ -162,14 +174,14 @@ public class PhotoDao {
                         rs.getInt("c"),
                         toLocalDate(rs.getDate("first_day")),
                         toLocalDate(rs.getDate("last_day")),
-                        0L, null, null),
+                        0L, null, null, null),
                 userId);
 
         // NULL 组与空串组（TRIM 后为 ''）合并成同一条未知桶（LinkedHashMap 只为保持稳定顺序，最终排序在 service 里做）
         Map<String, PlaceBucket> merged = new LinkedHashMap<>();
         for (PlaceBucket b : raw) {
             merged.merge(b.key(), b, (a, c) -> new PlaceBucket(a.key(), a.count() + c.count(),
-                    earlier(a.firstDay(), c.firstDay()), later(a.lastDay(), c.lastDay()), 0L, null, null));
+                    earlier(a.firstDay(), c.firstDay()), later(a.lastDay(), c.lastDay()), 0L, null, null, null));
         }
 
         List<PlaceBucket> out = new ArrayList<>(merged.size());
@@ -178,9 +190,12 @@ public class PhotoDao {
             PhotoRow cover = newest.isEmpty() ? null : newest.get(0);
             long coverId = cover == null ? 0L : cover.id();
             // 封面那张的滤镜跟着一起带出去：地点列表的封面缩略图也要套滤镜（SPEC 2026-12-22 §0 第 8 条）
+            // 强度同理（SPEC 2026-12-22 第 2 批 §0 第 4 条）：这里给库里的原值（可能为 NULL=存量行），
+            // 「原片省略 / 存量 NULL 按 100」的展示口径统一在 service 的 placeList 里落（与 PhotoView 的 toView 同一套规则）。
             out.add(new PlaceBucket(b.key(), b.count(), b.firstDay(), b.lastDay(), coverId,
                     cover == null ? null : cover.filterId(),
-                    cover == null ? null : cover.filterVersion()));
+                    cover == null ? null : cover.filterVersion(),
+                    cover == null ? null : cover.filterStrength()));
         }
         return out;
     }
@@ -193,7 +208,7 @@ public class PhotoDao {
      */
     public List<PhotoRow> placePage(long userId, String key, LocalDate cursorDay, Long cursorId, int size) {
         boolean unknown = UNKNOWN_KEY.equals(key);
-        String sql = "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version FROM pr_photo "
+        String sql = "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version, filter_strength FROM pr_photo "
                 + "WHERE user_id = ? AND dup_of IS NULL AND deleted = 0 "
                 + (unknown ? "AND (city IS NULL OR TRIM(city) = '') " : "AND TRIM(city) = ? ")
                 + (cursorDay == null ? "" : "AND (shot_day < ? OR (shot_day = ? AND id < ?)) ")
@@ -255,7 +270,7 @@ public class PhotoDao {
     /** 那年今日：同月同日、往年的照片。 */
     public List<PhotoRow> sameDayPastYears(long userId, LocalDate today, int limit) {
         return jdbc.query(
-                "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version FROM pr_photo "
+                "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version, filter_strength FROM pr_photo "
                         + "WHERE user_id = ? AND dup_of IS NULL AND deleted = 0 "
                         + "AND MONTH(shot_day) = MONTH(?) AND DAY(shot_day) = DAY(?) AND YEAR(shot_day) < YEAR(?) "
                         + "ORDER BY shot_day DESC, id DESC LIMIT ?",
@@ -334,7 +349,7 @@ public class PhotoDao {
         for (int i = 0; i < ids.size(); i++) {
             marks.add("?");
         }
-        String sql = "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version "
+        String sql = "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version, filter_strength "
                 + "FROM pr_photo WHERE user_id = ? AND id IN (" + String.join(",", marks) + ") "
                 + "AND deleted = 0 AND dup_of IS NULL";
         List<Object> args = new ArrayList<>(ids.size() + 1);
@@ -363,7 +378,7 @@ public class PhotoDao {
     /** 兜底：最近的照片（今天没回忆时，顺延到有照片的日子）。 */
     public List<PhotoRow> latest(long userId, int limit) {
         return jdbc.query(
-                "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version FROM pr_photo "
+                "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version, filter_strength FROM pr_photo "
                         + "WHERE user_id = ? AND dup_of IS NULL AND deleted = 0 ORDER BY shot_day DESC, id DESC LIMIT ?",
                 MAPPER, userId, limit);
     }
@@ -371,7 +386,7 @@ public class PhotoDao {
     /** 某一天的全部照片（按天看：回忆页/兜底都按天整批给）。 */
     public List<PhotoRow> byDay(long userId, LocalDate day, int limit) {
         return jdbc.query(
-                "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version FROM pr_photo "
+                "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version, filter_strength FROM pr_photo "
                         + "WHERE user_id = ? AND dup_of IS NULL AND deleted = 0 AND shot_day = ? "
                         + "ORDER BY id DESC LIMIT ?",
                 MAPPER, userId, java.sql.Date.valueOf(day), limit);
@@ -406,7 +421,7 @@ public class PhotoDao {
      */
     public int deletePhoto(long userId, long photoId) {
         List<PhotoDao.PhotoRow> rows = jdbc.query(
-                "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version FROM pr_photo "
+                "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version, filter_strength FROM pr_photo "
                         + "WHERE user_id = ? AND id = ?", MAPPER, userId, photoId);
         if (rows.isEmpty()) {
             return 0;
@@ -423,21 +438,22 @@ public class PhotoDao {
     }
 
     /**
-     * 改一张照片的冲印风格滤镜（SPEC 2026-12-22 §一.4）。
+     * 改一张照片的冲印风格滤镜（SPEC 2026-12-22 §一.4；强度见同 SPEC 第 2 批 §0 第 4 条）。
      *
-     * <p>只动 {@code filter_id / filter_version} 两列：缩略图字节、{@code file_hash / phash /
+     * <p>只动 {@code filter_id / filter_version / filter_strength} 三列：缩略图字节、{@code file_hash / phash /
      * shot_day / thumb_key / thumb_size} 一个都不碰，也不碰 {@code pr_phash_bucket} /
      * {@code pr_timeline_day}（滤镜不参与去重、计数、排序）。</p>
      *
      * <p>WHERE 里的 {@code user_id = ? AND deleted = 0 AND dup_of IS NULL} 与列表查询的可见性口径
      * 完全一致：别人的照片 / 不存在 / 已删 / 被判重复的残留行都改不到，返回 0 由 service 抛
-     * 「照片不存在」。{@code filterId/filterVersion} 传 null 即清成原片。</p>
+     * 「照片不存在」。三列一起写：{@code filterId} 传 null 即清成原片（三列同 NULL）；
+     * 只改强度（同 id/version）也会走到这里并落库。</p>
      *
      * @return 受影响行数：0 表示该照片不可改（不存在 / 非本人 / 已删 / dup 残留）
      */
-    public int updateFilter(long userId, long photoId, String filterId, Integer filterVersion) {
+    public int updateFilter(long userId, long photoId, String filterId, Integer filterVersion, Integer filterStrength) {
         return jdbc.update(
-                "UPDATE pr_photo SET filter_id = ?, filter_version = ? "
+                "UPDATE pr_photo SET filter_id = ?, filter_version = ?, filter_strength = ? "
                         + "WHERE id = ? AND user_id = ? AND deleted = 0 AND dup_of IS NULL",
                 ps -> {
                     ps.setString(1, filterId);
@@ -446,22 +462,32 @@ public class PhotoDao {
                     } else {
                         ps.setInt(2, filterVersion);
                     }
-                    ps.setLong(3, photoId);
-                    ps.setLong(4, userId);
+                    if (filterStrength == null) {
+                        ps.setNull(3, java.sql.Types.TINYINT);
+                    } else {
+                        ps.setInt(3, filterStrength);
+                    }
+                    ps.setLong(4, photoId);
+                    ps.setLong(5, userId);
                 });
     }
 
+    /**
+     * 一行照片。{@code filterId/filterVersion/filterStrength} 是冲印风格三列，原片时三个都是 null；
+     * {@code filterStrength} 库里的 NULL 表示「存量行 / 未设置」，展示时按 100 输出（在 service 里落）。
+     */
     public record PhotoRow(long id, LocalDate shotDay, String thumbKey,
                            String devModel, String city, int width, int height,
-                           String filterId, Integer filterVersion) {
+                           String filterId, Integer filterVersion, Integer filterStrength) {
     }
 
     /**
      * 一个地点桶：key 为 {@link #UNKNOWN_KEY} 时表示未知桶；coverPhotoId 是该桶最新一张的 id，
-     * coverFilterId/coverFilterVersion 是同一张照片的冲印风格（null = 原片）。
+     * coverFilterId/coverFilterVersion/coverFilterStrength 是同一张照片的冲印风格（null = 原片）。
      */
     public record PlaceBucket(String key, int count, LocalDate firstDay, LocalDate lastDay,
-                              long coverPhotoId, String coverFilterId, Integer coverFilterVersion) {
+                              long coverPhotoId, String coverFilterId, Integer coverFilterVersion,
+                              Integer coverFilterStrength) {
     }
 
     public record YearCount(int year, int count) {
