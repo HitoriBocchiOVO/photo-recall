@@ -108,14 +108,64 @@ CREATE TABLE IF NOT EXISTS pr_upload_session (
     UNIQUE KEY uk_pr_upload_id (upload_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 家庭共享成员（第 3 阶段启用，第 1 阶段只建表不写）----------------------------
-CREATE TABLE IF NOT EXISTS pr_album_member (
+-- 家庭共享（SPEC 2026-12-23b）--------------------------------------------------
+-- 四张表的关系：
+--   pr_family        一个用户同时只能属于 1 个家庭；owner_id 唯一（一个人最多创建一个家庭）；
+--   pr_family_member 家庭成员（OWNER = 创建者，VIEWER = 邀请码加入），上限 20 人（含 OWNER）；
+--   pr_album         共享相册，挂在家庭下，同家庭内不可重名（一个相册只属于一个家庭）；
+--   pr_album_photo   相册 ↔ 照片的关联（「挑出来放进相册」），是跨用户可见性的唯一依据。
+--
+-- 可见性铁律：一张照片能被看到，当且仅当 ① 我是照片所有者，或
+-- ② 我是某家庭成员且该照片被放进了这个家庭的某个共享相册（pr_album_photo 有关联）。
+-- 没有第三种。移除关联 / 退出家庭后立即不可见。
+--
+-- 约束（应用层 + 唯一索引兜底）：
+--   * 邀请码 = pr_family.invite_code（8 位、唯一，OWNER 可轮换，旧码立即失效）；
+--   * 家庭名不可改（{OWNER 昵称}的家，创建时快照）；
+--   * 相册名创建时定且不可改名，同家庭内唯一 → uk_pr_album_family_name。
+--
+-- 名字口径提醒：本组表**没有** invite_code 列（旧 pr_album_member 的 invite_code 已删），
+-- 邀请码只存在 pr_family 上。
+CREATE TABLE IF NOT EXISTS pr_family (
     id          BIGINT      AUTO_INCREMENT PRIMARY KEY,
-    album_id    BIGINT      NOT NULL COMMENT '回忆组 id',
-    user_id     BIGINT      NOT NULL,
-    role        VARCHAR(16) NOT NULL DEFAULT 'VIEWER' COMMENT 'OWNER/EDITOR/VIEWER',
-    invite_code CHAR(8)     NULL,
+    owner_id    BIGINT      NOT NULL COMMENT '创建者 user id',
+    name        VARCHAR(50) NOT NULL COMMENT '家庭名（自动 {OWNER 昵称}的家，不可改）',
+    invite_code CHAR(8)     NOT NULL COMMENT '当前邀请码，OWNER 可轮换',
     create_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE KEY uk_pr_album_member (album_id, user_id),
-    KEY idx_pr_album_invite (invite_code)
+    UNIQUE KEY uk_pr_family_owner (owner_id),
+    UNIQUE KEY uk_pr_family_invite (invite_code)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 家庭成员（OWNER 唯一 / VIEWER 为邀请码加入的成员）
+-- role 只有两种取值：OWNER / VIEWER（v1 不做相册级角色，见 SPEC §五.3）
+CREATE TABLE IF NOT EXISTS pr_family_member (
+    id          BIGINT      AUTO_INCREMENT PRIMARY KEY,
+    family_id   BIGINT      NOT NULL COMMENT '家庭 id',
+    user_id     BIGINT      NOT NULL,
+    role        VARCHAR(16) NOT NULL DEFAULT 'VIEWER' COMMENT 'OWNER/VIEWER',
+    create_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_pr_family_member (family_id, user_id),
+    KEY idx_pr_family_member_user (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 共享相册（挂在家庭下；相册对其所在家庭的**全部成员**可见）
+CREATE TABLE IF NOT EXISTS pr_album (
+    id          BIGINT      AUTO_INCREMENT PRIMARY KEY,
+    family_id   BIGINT      NOT NULL COMMENT '所属家庭',
+    name        VARCHAR(30) NOT NULL COMMENT '共享相册名（1-20 字）',
+    created_by  BIGINT      NOT NULL COMMENT '相册创建者 user id',
+    create_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_pr_album_family_name (family_id, name),
+    KEY idx_pr_album_family (family_id, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 相册里挑进来的照片（只存关联，不复制照片行；删相册 / 移出相册都不删原图）
+CREATE TABLE IF NOT EXISTS pr_album_photo (
+    id          BIGINT      AUTO_INCREMENT PRIMARY KEY,
+    album_id    BIGINT      NOT NULL,
+    photo_id    BIGINT      NOT NULL,
+    added_by    BIGINT      NOT NULL COMMENT '谁放进来的 user id',
+    create_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_pr_album_photo (album_id, photo_id),
+    KEY idx_pr_album_photo_photo (photo_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

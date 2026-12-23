@@ -134,6 +134,22 @@ public class PhotoDao {
         return rows.isEmpty() ? null : rows.get(0);
     }
 
+    /**
+     * 按 id 取照片行，<b>不限所有者</b>（家庭共享相册的缩略图授权用，SPEC 2026-12-23b §二.4）。
+     *
+     * <p>只给「已经通过 {@code FamilyDao.canViewPhoto} 授权」的调用方用 ——
+     * 这里没有任何用户隔离条件，<b>不要</b>在没做权限判断的地方直接调它。</p>
+     *
+     * <p>过滤口径与 {@link #findById} 一致：{@code deleted = 0 AND dup_of IS NULL}
+     * （软删 / 被判重复的残留行不算「看得见」）。</p>
+     */
+    public PhotoRow findByIdAny(long id) {
+        List<PhotoRow> rows = jdbc.query(
+                "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version, filter_strength "
+                        + "FROM pr_photo WHERE id = ? AND deleted = 0 AND dup_of IS NULL", MAPPER, id);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
     /** 时间线游标页：shot_day desc, id desc。 */
     public List<PhotoRow> page(long userId, LocalDate cursorDay, Long cursorId, int size) {
         String sql = "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version, filter_strength FROM pr_photo "

@@ -25,6 +25,12 @@ public final class PhotoDtos {
      * <b>语义</b>：原片（{@code filterId == null}）→ null（non_null 下省略）；有滤镜但库里
      * {@code filter_strength} 为 NULL（存量行）→ 输出 <b>100</b>（默认满强度）；否则原值。
      * {@code 0} 是合法值（视觉等于原片，但滤镜选择仍然保留），不能当"缺省"处理。</p>
+     *
+     * <p>作者两列（SPEC 2026-12-23b §0.3）：<b>只有共享相册时间线才有值</b>
+     * （{@code ownerId / ownerName}）。个人接口（{@code /api/timeline}、地点、回忆…）
+     * 走同一个 {@code toView} 时这两列是 null → 在 {@code non_null} 下<b>自然省略</b>，
+     * 所以既有响应一个字段都没多。{@code ownerName} 的规则 = {@code nickname}（空白取
+     * {@code username}，再空取 {@code 用户{id}}）。</p>
      */
     public record PhotoView(
             long id,
@@ -34,7 +40,9 @@ public final class PhotoDtos {
             String thumbUrl,   // /api/photo/{id}/thumb
             String filterId,        // 新增：vintage/cool/silver，NULL=原片 → non_null 下字段省略
             Integer filterVersion,  // 新增：滤镜定义版本，NULL=原片 → 省略
-            Integer filterStrength  // 新增：滤镜强度 0..100，NULL=原片 → 省略（存量行读出来按 100）
+            Integer filterStrength, // 新增：滤镜强度 0..100，NULL=原片 → 省略（存量行读出来按 100）
+            Long ownerId,           // 新增：照片作者 user id，仅相册时间线有值 → 其它接口省略
+            String ownerName        // 新增：照片作者展示名，仅相册时间线有值 → 其它接口省略
     ) {
     }
 

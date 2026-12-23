@@ -1,6 +1,7 @@
 package com.ysj.photorecall.service;
 
 import com.ysj.photorecall.config.ObjectStorageService;
+import com.ysj.photorecall.dao.FamilyDao;
 import com.ysj.photorecall.dao.PhotoDao;
 import com.ysj.photorecall.dto.ImportDtos;
 import com.ysj.photorecall.dto.PhotoDtos;
@@ -22,6 +23,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 照片写读的主服务：上传落库、时间线、那年今日、缩略图取字节。
@@ -38,6 +40,14 @@ public class PhotoService {
     private final DedupeService dedupeService;
     private final ObjectStorageService storage;
     private final RecallPopupService recallPopupService;
+    /**
+     * 家庭共享相册的两处落点（SPEC 2026-12-23b §二.4）：缩略图授权扩展与「删照片联动」。
+     *
+     * <p>只依赖 {@code FamilyDao}（不依赖 {@code FamilyService}）—— 反过来
+     * {@code FamilyService} 要用本类的游标/视图工具，两个 Service 互相依赖会被 Spring 拒掉
+     * （Boot 2.6+ 默认禁止循环引用）。</p>
+     */
+    private final FamilyDao familyDao;
 
     /**
      * 冲印风格滤镜白名单（逗号分隔）。后端只认这一个配置项（SPEC 2026-12-22 §0 第 5 条）：
@@ -539,10 +549,29 @@ public class PhotoService {
 
     /* ---------------- 缩略图 ---------------- */
 
+    /**
+     * 取缩略图字节（可见性 = ① 我是照片所有者，或 ② 我是家庭成员且照片在该家庭的某个共享相册里）。
+     *
+     * <p>顺序不能反：先走<b>原来的</b>「自己的照片」查询（{@code findById}，按 {@code user_id}
+     * 过滤），命中就直接返回 —— 私人照片的口径一行没变；查不到时再看共享授权
+     * （{@link FamilyDao#canViewPhoto}：{@code pr_album_photo → pr_album → pr_family_member}
+     * 且照片是活的），授权通过后按 id 取行（{@link PhotoDao#findByIdAny}，同样要求
+     * {@code deleted = 0 AND dup_of IS NULL}）。</p>
+     *
+     * <p>两条都不成立 → 返回 {@code null}，由 Controller 回 <b>HTTP 404</b>
+     * （不泄露存在性）。移除相册关联 / 退出家庭后这里立刻查不到 → 马上回到 404。</p>
+     */
     public byte[] thumb(long userId, long photoId) {
         PhotoDao.PhotoRow row = photoDao.findById(userId, photoId);
         if (row == null) {
-            return null;
+            // 不是我的照片：只有当「我是某家庭成员 且 照片在这个家庭的某个相册里」才放行
+            if (!familyDao.canViewPhoto(userId, photoId)) {
+                return null;
+            }
+            row = photoDao.findByIdAny(photoId);
+            if (row == null) {
+                return null;
+            }
         }
         return storage.get(row.thumbKey());
     }
@@ -555,7 +584,14 @@ public class PhotoService {
      * <p>物理删的理由见 {@link com.ysj.photorecall.dao.PhotoDao#deletePhoto}：
      * 软删会占住唯一索引 (user_id, file_hash)，导致同一张图删了之后再也导不回来（实测 5000）。
      * 第一版没有回收站，所以"删了就真删"，不留假状态。</p>
+     *
+     * <p>家庭共享相册联动（SPEC §0.1-18）：照片被删时<b>同时删掉它在 {@code pr_album_photo}
+     * 里的所有关联</b>（{@link FamilyDao#deleteAlbumPhotoByPhotoId}）。不删的话相册里会残留
+     * 指向已删照片的关联：相册时间线少一条、但相册的 count 还把它算着。
+     * 本方法 {@code @Transactional} 把「删照片行 + 清关联」包在同一个事务里，
+     * 原有行为（物理删 + 清 pHash 桶 + 计数减 1 + 删对象存储文件）一步没变。</p>
      */
+    @Transactional
     public void delete(long userId, long photoId) {
         PhotoDao.PhotoRow row = photoDao.findById(userId, photoId);
         if (row == null) {
@@ -565,13 +601,16 @@ public class PhotoService {
         if (affected == 0) {
             throw new BizException(com.ysj.photorecall.common.ErrorCode.PARAM_INVALID, "照片不存在");
         }
+        // 同事务：清掉这张照片在所有共享相册里的关联（照片行本身已经删了）
+        int unlinked = familyDao.deleteAlbumPhotoByPhotoId(photoId);
         try {
             storage.delete(row.thumbKey());
         } catch (Exception e) {
             // 文件删失败不回滚：用户视角已经删掉了，孤儿文件由后续清理任务兜底
             log.warn("[删除] 存储文件删除失败（已软删）key={}", row.thumbKey(), e);
         }
-        log.info("[删除] userId={} photoId={} day={}", userId, photoId, row.shotDay());
+        log.info("[删除] userId={} photoId={} day={} unlinkedAlbumPhotos={}",
+                userId, photoId, row.shotDay(), unlinked);
     }
 
     /* ---------------- 冲印风格滤镜（非破坏性，SPEC 2026-12-22） ---------------- */
@@ -611,12 +650,25 @@ public class PhotoService {
     /* ---------------- 内部 ---------------- */
 
     private PhotoDtos.PhotoView toView(PhotoDao.PhotoRow r) {
+        // ownerId / ownerName 传 null：个人接口（/api/timeline、地点、回忆…）的响应里
+        // 这两个字段在 non_null 下自然省略 —— 既有响应一个字段都没多。
+        return toAlbumView(r, null, null);
+    }
+
+    /**
+     * 相册时间线用的视图：字段与 {@link #toView} 完全一致，<b>多了作者</b>
+     * （{@code ownerId / ownerName}，SPEC §0.3）。共用一个方法保证两种视图永远同口径。
+     *
+     * <p>package-private：{@code FamilyService} 在同一个包里直接调用它。</p>
+     */
+    PhotoDtos.PhotoView toAlbumView(PhotoDao.PhotoRow r, Long ownerId, String ownerName) {
         return new PhotoDtos.PhotoView(
                 r.id(),
                 r.shotDay() == null ? null : r.shotDay().format(DAY),
                 r.city(), r.devModel(), thumbUrl(r.id()),
                 r.filterId(), r.filterVersion(),
-                filterStrengthForView(r.filterId(), r.filterStrength()));
+                filterStrengthForView(r.filterId(), r.filterStrength()),
+                ownerId, ownerName);
     }
 
     /**
@@ -627,7 +679,7 @@ public class PhotoService {
      *   <li>否则原值（<b>0 是合法强度</b>，不能当缺省处理）。</li>
      * </ul>
      */
-    private static Integer filterStrengthForView(String filterId, Integer filterStrength) {
+    static Integer filterStrengthForView(String filterId, Integer filterStrength) {
         if (filterId == null) {
             return null;
         }
@@ -793,12 +845,22 @@ public class PhotoService {
     }
 
     private String encodeCursor(PhotoDao.PhotoRow row) {
-        String raw = row.shotDay().format(DAY) + "|" + row.id();
+        return encodeCursor(row.shotDay(), row.id());
+    }
+
+    /**
+     * 游标编码 {@code base64("yyyy-MM-dd|id")}（按 shot_day + id）。
+     *
+     * <p>package-private：{@code FamilyService.albumTimeline} 用同一份实现 —— 相册时间线的
+     * 游标口径必须与 {@code /api/timeline} 完全一致，不能各写一套。</p>
+     */
+    String encodeCursor(LocalDate day, long id) {
+        String raw = day.format(DAY) + "|" + id;
         return Base64.getUrlEncoder().withoutPadding().encodeToString(raw.getBytes());
     }
 
-    /** 解析后的游标锚点：shot_day + id（分页谓词严格小于该锚点）。 */
-    private record CursorAnchor(LocalDate day, long id) {
+    /** 解析后的游标锚点：shot_day + id（分页谓词严格小于该锚点）。package-private 同 {@link #encodeCursor}。 */
+    record CursorAnchor(LocalDate day, long id) {
     }
 
     /**
@@ -811,7 +873,7 @@ public class PhotoService {
      * DateTimeParseException / NumberFormatException 冒到全局处理器，返回 code=5000（服务异常）而不是参数错误。
      * {@code /api/timeline} 与 {@code /api/place/photos} 共用本方法，两处行为一致。</p>
      */
-    private CursorAnchor parseCursor(String cursor) {
+    CursorAnchor parseCursor(String cursor) {
         if (cursor == null || cursor.isBlank()) {
             return null;
         }
