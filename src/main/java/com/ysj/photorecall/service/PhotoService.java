@@ -3,6 +3,7 @@ package com.ysj.photorecall.service;
 import com.ysj.photorecall.config.ObjectStorageService;
 import com.ysj.photorecall.dao.FamilyDao;
 import com.ysj.photorecall.dao.PhotoDao;
+import com.ysj.photorecall.dao.ShareDao;
 import com.ysj.photorecall.dto.ImportDtos;
 import com.ysj.photorecall.dto.PhotoDtos;
 import com.ysj.photorecall.common.BizException;
@@ -48,6 +49,15 @@ public class PhotoService {
      * （Boot 2.6+ 默认禁止循环引用）。</p>
      */
     private final FamilyDao familyDao;
+
+    /**
+     * 分享联删（SPEC 2026-12-23 §0.1-10）：删照片时**同一事务**删掉该照片的所有 {@code pr_share} 行。
+     *
+     * <p>同样只依赖 Dao（不依赖 {@code ShareService}）—— {@code ShareService} 反过来要用
+     * 本类的滤镜展示口径，两个 Service 互相依赖会被 Spring 拒掉。其实本类只用到
+     * {@code ShareService} 的一个 static 工具，天然没有循环，但保持与 {@link #familyDao} 一致的写法。</p>
+     */
+    private final ShareDao shareDao;
 
     /**
      * 冲印风格滤镜白名单（逗号分隔）。后端只认这一个配置项（SPEC 2026-12-22 §0 第 5 条）：
@@ -603,14 +613,17 @@ public class PhotoService {
         }
         // 同事务：清掉这张照片在所有共享相册里的关联（照片行本身已经删了）
         int unlinked = familyDao.deleteAlbumPhotoByPhotoId(photoId);
+        // 同事务：删掉这张照片的所有分享（含已撤销 / 已过期的历史行，SPEC 2026-12-23 §0.1-10）。
+        // 不删的话「我的分享」会指向已删照片，公开链接还可能拿不到图（应立刻变成「已失效」）
+        int unshared = shareDao.deleteByPhotoId(photoId);
         try {
             storage.delete(row.thumbKey());
         } catch (Exception e) {
             // 文件删失败不回滚：用户视角已经删掉了，孤儿文件由后续清理任务兜底
             log.warn("[删除] 存储文件删除失败（已软删）key={}", row.thumbKey(), e);
         }
-        log.info("[删除] userId={} photoId={} day={} unlinkedAlbumPhotos={}",
-                userId, photoId, row.shotDay(), unlinked);
+        log.info("[删除] userId={} photoId={} day={} unlinkedAlbumPhotos={} deletedShares={}",
+                userId, photoId, row.shotDay(), unlinked, unshared);
     }
 
     /* ---------------- 冲印风格滤镜（非破坏性，SPEC 2026-12-22） ---------------- */

@@ -169,3 +169,28 @@ CREATE TABLE IF NOT EXISTS pr_album_photo (
     UNIQUE KEY uk_pr_album_photo (album_id, photo_id),
     KEY idx_pr_album_photo_photo (photo_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ----------------------------------------------------------------------------
+-- pr_share：分享卡片 + 只读链接（公开分享，SPEC 2026-12-23 §0.2）
+--
+-- 一行 = 一张照片对外的一条只读链接；share_key 是 16 位 base62（A-Za-z0-9，
+-- SecureRandom 生成，uk_pr_share_key 兜底重试），不可枚举。
+-- 有效分享 = revoked = 0 AND expire_at > NOW()（读取时判定，没有定时任务）。
+-- 同一张照片同时只保留 1 条有效分享（重复分享复用同一条、只更新 caption）；
+-- 撤销 = 置 revoked = 1（不物理删，保留 view_count）。
+-- 删照片（DELETE /api/photo/{id}）时在同事务里删掉该照片的所有 pr_share 行。
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS pr_share (
+    id          BIGINT      AUTO_INCREMENT PRIMARY KEY,
+    share_key   CHAR(16)    NOT NULL COMMENT '分享 key（base62 16 位，不可枚举）',
+    photo_id    BIGINT      NOT NULL COMMENT '被分享的照片',
+    owner_id    BIGINT      NOT NULL COMMENT '分享创建者 = 照片所有者',
+    caption     VARCHAR(64) NULL COMMENT '一句话文案（按码点 ≤20，可空）',
+    expire_at   DATETIME    NOT NULL COMMENT '过期时间（创建时 now + 7 天）',
+    revoked     TINYINT     NOT NULL DEFAULT 0 COMMENT '1=作者已撤销',
+    view_count  INT         NOT NULL DEFAULT 0 COMMENT '只读页打开次数',
+    create_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_pr_share_key (share_key),
+    KEY idx_pr_share_photo (photo_id),
+    KEY idx_pr_share_owner (owner_id, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
