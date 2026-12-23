@@ -25,7 +25,9 @@ public class WebConfig implements WebMvcConfigurer {
                 .addPathPatterns("/api/**")
                 .excludePathPatterns(
                         "/api/health",
-                        "/api/device/register"
+                        "/api/device/register",
+                        // 登录不要令牌（手上还没有账号的令牌；失败限频在 service 里靠 Redis 做）
+                        "/api/auth/login"
                 );
     }
 

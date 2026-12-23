@@ -14,14 +14,28 @@ CREATE DATABASE IF NOT EXISTS photo_recall
 USE photo_recall;
 
 -- 用户 ------------------------------------------------------------------------
+-- 身份模型（SPEC 2026-12-23 §0 第 1 条）：一行 pr_user = 一个用户。
+--   * 匿名用户只有 device_id；注册是把当前匿名行**就地升级**（补 username/password_hash，
+--     同一个 id，照片的 user_id 不变，所以照片零迁移）；
+--   * device_id 改为可 NULL：登出时解绑设备（置 NULL），之后同一个 deviceId 再 register
+--     会拿到新的匿名 userId，而不是又回到账号行；
+--   * 用户名 / 手机号用唯一索引兜底并发（MySQL 唯一索引允许多个 NULL，所以匿名行不冲突）。
 CREATE TABLE IF NOT EXISTS pr_user (
-    id          BIGINT       AUTO_INCREMENT PRIMARY KEY,
-    device_id   VARCHAR(64)  NOT NULL COMMENT '匿名设备标识，首版不做注册',
-    nickname    VARCHAR(50)  NULL,
-    active_flag TINYINT      NOT NULL DEFAULT 1 COMMENT '1=活跃，预计算只跑活跃用户',
-    last_open   DATETIME     NULL,
-    create_time DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE KEY uk_pr_user_device (device_id)
+    id             BIGINT       AUTO_INCREMENT PRIMARY KEY,
+    device_id      VARCHAR(64)  NULL COMMENT '匿名设备标识；登出后解绑为 NULL',
+    username       VARCHAR(32)  NULL COMMENT '登录用户名（3-20 位字母数字下划线），NULL=匿名',
+    password_hash  VARCHAR(100) NULL COMMENT 'BCrypt 哈希',
+    nickname       VARCHAR(50)  NULL,
+    phone          VARCHAR(20)  NULL COMMENT '绑定手机号，NULL=未绑定',
+    phone_verified TINYINT      NOT NULL DEFAULT 0 COMMENT '1=已短信验证；本期恒 0',
+    avatar_key     VARCHAR(200) NULL COMMENT '头像对象存储 key',
+    token_epoch    INT          NOT NULL DEFAULT 0 COMMENT '令牌纪元：改密码 +1，旧令牌全失效',
+    active_flag    TINYINT      NOT NULL DEFAULT 1 COMMENT '1=活跃，预计算只跑活跃用户',
+    last_open      DATETIME     NULL,
+    create_time    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_pr_user_device (device_id),
+    UNIQUE KEY uk_pr_user_username (username),
+    UNIQUE KEY uk_pr_user_phone (phone)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 照片（只存元数据 + 缩略图 key）------------------------------------------------
