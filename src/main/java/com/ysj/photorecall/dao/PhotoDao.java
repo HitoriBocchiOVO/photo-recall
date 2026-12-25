@@ -294,6 +294,127 @@ public class PhotoDao {
                 java.sql.Date.valueOf(today), limit);
     }
 
+    /* ---------------- 年度印样册（只读聚合，SPEC 2026-12-25 §二） ---------------- */
+
+    /**
+     * 年度印样册的年份分布：只含有照片的年份，倒序（{@code GET /api/yearbook/years}）。
+     *
+     * <p>与 {@link #years} 同一主集合（{@code user_id = me AND deleted = 0 AND dup_of IS NULL}）：
+     * {@code GROUP BY} 天然只产出 {@code count > 0} 的年份，不需要额外 {@code HAVING}。
+     * 单独成一个方法而不是直接调 {@link #years}：契约（SPEC 2026-12-25 §一.1）把这条 SQL 写死了，
+     * 年度印样改口径时不该连带改动时间线跳年的行为。</p>
+     */
+    public List<YearCount> yearbookYears(long userId) {
+        return jdbc.query(
+                "SELECT YEAR(shot_day) AS y, COUNT(*) AS c FROM pr_photo "
+                        + "WHERE user_id = ? AND deleted = 0 AND dup_of IS NULL "
+                        + "GROUP BY y ORDER BY y DESC",
+                (rs, i) -> new YearCount(rs.getInt("y"), rs.getInt("c")), userId);
+    }
+
+    /**
+     * 某年（区间 {@code [from, to)}，走 {@code idx_pr_photo_alive}）的总览：
+     * 张数 / 天数（{@code COUNT(DISTINCT shot_day)}）/ 非空城市去重数 / 最早与最晚 {@code shot_day}。
+     *
+     * <p>{@code cityCount} 的口径必须与 {@link #yearbookCities} 的 WHERE 一致（{@code city IS NOT NULL
+     * AND TRIM(city) <> ''}，TRIM 只去 0x20 空格，与 place 模块同口径），否则「N 个地方」和下面
+     * Top3 列表的来源会对不上。</p>
+     *
+     * <p>无 {@code GROUP BY} 的聚合恒返回 1 行：该年零照片时 {@code photoCount/dayCount/cityCount = 0}、
+     * {@code firstDay/lastDay = null}（service 转成省略字段）。</p>
+     */
+    public YearbookSummary yearbookSummary(long userId, LocalDate from, LocalDate to) {
+        return jdbc.queryForObject(
+                "SELECT COUNT(*) AS photo_count, COUNT(DISTINCT shot_day) AS day_count, "
+                        + "COUNT(DISTINCT CASE WHEN city IS NOT NULL AND TRIM(city) <> '' THEN TRIM(city) END) AS city_count, "
+                        + "MIN(shot_day) AS first_day, MAX(shot_day) AS last_day "
+                        + "FROM pr_photo WHERE user_id = ? AND deleted = 0 AND dup_of IS NULL "
+                        + "AND shot_day >= ? AND shot_day < ?",
+                (rs, i) -> new YearbookSummary(
+                        rs.getLong("photo_count"),
+                        rs.getLong("day_count"),
+                        rs.getLong("city_count"),
+                        toLocalDate(rs.getDate("first_day")),
+                        toLocalDate(rs.getDate("last_day"))),
+                userId, java.sql.Date.valueOf(from), java.sql.Date.valueOf(to));
+    }
+
+    /**
+     * 某年每个月的张数（{@code [from, to)}）。
+     *
+     * <p><b>只返回有照片的月份</b> —— 没有照片的月份不在结果里，由 service 补 0 并保持 12 格 &#40;SPEC §0.2&#41;。
+     * 用日期区间而不是 {@code YEAR(shot_day)} 函数过滤，才能吃到 {@code idx_pr_photo_alive}。</p>
+     */
+    public List<MonthCount> monthCounts(long userId, LocalDate from, LocalDate to) {
+        return jdbc.query(
+                "SELECT MONTH(shot_day) AS m, COUNT(*) AS c FROM pr_photo "
+                        + "WHERE user_id = ? AND deleted = 0 AND dup_of IS NULL "
+                        + "AND shot_day >= ? AND shot_day < ? GROUP BY m ORDER BY m",
+                (rs, i) -> new MonthCount(rs.getInt("m"), rs.getLong("c")),
+                userId, java.sql.Date.valueOf(from), java.sql.Date.valueOf(to));
+    }
+
+    /**
+     * 某个月（{@code [from, to)} 通常是该月的 1 日到次月 1 日）的封面：该月最新一张
+     * （{@code shot_day DESC, id DESC} 第一条）。
+     *
+     * <p>排序口径与 {@link #page} / {@link #placePage} 完全一致，「该月最新一张」只有一份定义。
+     * 每个月 1 条 SQL（一年最多 12 条固定开销），与 {@link #placeSummaries} 取桶封面的 N+1 取舍同源：
+     * 封面的滤镜三列跟着 {@link PhotoRow} 一起带出（可空列用 {@link #nullableInt} 安全读，
+     * 原片与 {@code filter_version=0} 不会混）。</p>
+     *
+     * @return 该月没有任何照片时返回 null
+     */
+    public PhotoRow monthCover(long userId, LocalDate from, LocalDate to) {
+        List<PhotoRow> rows = jdbc.query(
+                "SELECT id, shot_day, thumb_key, dev_model, city, width, height, filter_id, filter_version, filter_strength "
+                        + "FROM pr_photo WHERE user_id = ? AND deleted = 0 AND dup_of IS NULL "
+                        + "AND shot_day >= ? AND shot_day < ? ORDER BY shot_day DESC, id DESC LIMIT 1",
+                MAPPER, userId, java.sql.Date.valueOf(from), java.sql.Date.valueOf(to));
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /**
+     * 某年城市 Top3：按 {@code TRIM(city)} 分组，排序 {@code count DESC, label ASC}，取前 3 条。
+     *
+     * <p>空 / 纯空格 city 用 {@code city IS NOT NULL AND TRIM(city) <> ''} 排除（不统计、不出现，
+     * 也不归到任何「未知」桶 —— 年度印样没有「未知地点」这一行，SPEC §0.1-5）。
+     * {@code TRIM} 只去 0x20 空格，与 place 模块口径一致。{@code label} 就是 TRIM 后的原文，不拆省/市。</p>
+     */
+    public List<CityBucket> yearbookCities(long userId, LocalDate from, LocalDate to) {
+        return jdbc.query(
+                "SELECT TRIM(city) AS label, COUNT(*) AS c FROM pr_photo "
+                        + "WHERE user_id = ? AND deleted = 0 AND dup_of IS NULL "
+                        + "AND shot_day >= ? AND shot_day < ? "
+                        + "AND city IS NOT NULL AND TRIM(city) <> '' "
+                        + "GROUP BY TRIM(city) ORDER BY c DESC, label ASC LIMIT 3",
+                (rs, i) -> new CityBucket(rs.getString("label"), rs.getLong("c")),
+                userId, java.sql.Date.valueOf(from), java.sql.Date.valueOf(to));
+    }
+
+    /**
+     * 某年最常用的冲印风格：非原片行（{@code filter_id IS NOT NULL AND filter_version IS NOT NULL}）
+     * 里 {@code (filter_id, filter_version)} 出现次数最多的一组。
+     *
+     * <p>排序 {@code count DESC, filter_id ASC, filter_version DESC} —— 同数 tie 的定序也写死在 SQL 里，
+     * 保证同一份数据每次返回同一组（SPEC §一.2）。取不出（该年全是原片 / 零照片）返回 null。</p>
+     */
+    public TopFilterRow yearbookTopFilter(long userId, LocalDate from, LocalDate to) {
+        List<TopFilterRow> rows = jdbc.query(
+                "SELECT filter_id, filter_version, COUNT(*) AS c FROM pr_photo "
+                        + "WHERE user_id = ? AND deleted = 0 AND dup_of IS NULL "
+                        + "AND shot_day >= ? AND shot_day < ? "
+                        + "AND filter_id IS NOT NULL AND filter_version IS NOT NULL "
+                        + "GROUP BY filter_id, filter_version "
+                        + "ORDER BY c DESC, filter_id ASC, filter_version DESC LIMIT 1",
+                (rs, i) -> new TopFilterRow(
+                        rs.getString("filter_id"),
+                        rs.getInt("filter_version"),
+                        rs.getLong("c")),
+                userId, java.sql.Date.valueOf(from), java.sql.Date.valueOf(to));
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
     /* ---------------- 那年今日预计算（pr_memory_push 物化，SPEC 2026-12-22 §一.4） ---------------- */
 
     /**
@@ -507,6 +628,32 @@ public class PhotoDao {
     }
 
     public record YearCount(int year, int count) {
+    }
+
+    /**
+     * 年度印样册：某年总览（{@code [from, to)} 区间内的张数 / 天数 / 非空城市去重数 /
+     * 最早与最晚 {@code shot_day}；该年零照片时 firstDay/lastDay 为 null）。
+     */
+    public record YearbookSummary(long photoCount, long dayCount, long cityCount,
+                                  LocalDate firstDay, LocalDate lastDay) {
+    }
+
+    /** 年度印样册：某年某月的张数（只出现在「有照片的月份」）。 */
+    public record MonthCount(int month, long count) {
+    }
+
+    /**
+     * 年度印样册：某年城市 Top3 的一条。{@code label} 是 SQL 侧 {@code TRIM(city)} 的原文
+     * （不拆省/市，空 / 纯空格 city 已在 SQL 里排除）。
+     */
+    public record CityBucket(String label, long count) {
+    }
+
+    /**
+     * 年度印样册：某年出现次数最多的一组 {@code (filter_id, filter_version)}。
+     * {@code filterVersion} 可空列用 {@code getInt} 读（这里 SQL 已保证两列非空）。
+     */
+    public record TopFilterRow(String filterId, int filterVersion, long count) {
     }
 
     /**
